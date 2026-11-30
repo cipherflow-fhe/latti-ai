@@ -1,5 +1,5 @@
 import {createWriteStream} from 'node:fs';
-import {mkdir,readFile,writeFile,rename,link,stat,readdir} from 'node:fs/promises';
+import {mkdir,readFile,writeFile,rename,stat,readdir} from 'node:fs/promises';
 import {spawn,execFileSync} from 'node:child_process';
 import path from 'node:path';
 import {browserHarness} from './browser-harness.mjs';
@@ -37,12 +37,11 @@ try {
     summary.stages.push({name,startedMs:Date.now()});console.log('[batch]',name);
     await harness.beginPhase(name);await save('summary.json',summary);
   });
+  await harness.page.exposeFunction('batchMetric',async(name,value)=>save(name+'.json',value));
   await harness.page.exposeFunction('batchArtifact',async(name,data)=>{
     if(name==='keys'){await store(data,'keys');summary.keys=data.keys;await save('keys.json',data.keys);}
     else if(name==='runner'){
       await store(data,'bundle');
-      const profile=path.join(root,'keys',summary.keys.profileId,'public');await mkdir(profile,{recursive:true});
-      await link(path.join(root,'bundle/eval_context.bin'),path.join(profile,'eval_context.bin'));
     }else if(name==='input-batch'){
       await rename(path.join(root,data.transfer),path.join(root,'input.zip'));await save('input-batch.json',data.metadata);
     }else await store(data,name==='prefix-run'?'prefix-run':name);
@@ -55,7 +54,7 @@ try {
     gpuSampler=setInterval(()=>{try{const usage=execFileSync('nvidia-smi',['--query-compute-apps=used_gpu_memory','--format=csv,noheader,nounits'],{encoding:'utf8',timeout:2000});gpuPeak=Math.max(gpuPeak,...usage.trim().split('\n').map(Number).filter(Number.isFinite));}catch{}},250);
     try{await run('/usr/bin/time',['-v','-o',path.join(root,'native-memory.txt'),path.join(repo,'build/tools/evaluate_browser_task'),
       '--mode','server_provisioned_runner','--task-dir',path.join(root,'bundle'),'--batch-manifest',path.join(root,'native-inputs/batch.json'),
-      '--output-dir',path.join(root,'ciphertexts'),'--gpu'],'native.log');}
+      '--output-dir',path.join(root,'ciphertexts'),'--evaluation-directory',path.join(root,'keys',summary.keys.profileId,'public'),'--gpu'],'native.log');}
     finally{clearInterval(gpuSampler);gpuSampler=undefined;}
     await save('native-gpu.json',{peakMiB:gpuPeak,samplingIntervalMs:250});
     await native('zip-results');return 'output.zip';
@@ -92,15 +91,22 @@ try {
       onStage:batchStage,onProgress:()=>{},
       onArtifact:async(name,artifact)=>{
         if(name==='keys'){
+          await batchMetric('setup-timings',artifact.keys.timings);
+          const probe=await api.openBrowserClient({keyDirectory});
+          try {
+            await batchStage('restore-key-only-check');
+            const deferred=await probe.restore();
+            await batchStage('restore-evaluation-check');
+            const verified=await probe.restore({evaluationContext:'verify'});
+            if(deferred.keyIdentity!==artifact.keys.keyIdentity||verified.keyIdentity!==deferred.keyIdentity)throw new Error('Restore changed key identity');
+            await batchMetric('restore-timings',{deferred,verified});
+          }finally{await probe.close();}
           const profile=await keyDirectory.getDirectoryHandle(artifact.keys.profileId);
-          await batchArtifact(name,{transfers:(await exportTree(await profile.getDirectoryHandle('secret'))).transfers.map(([n,t])=>[artifact.keys.profileId+'/secret/'+n,t])
-            .concat([[artifact.keys.profileId+'/manifest.json',await transfer(await profile.getFileHandle('manifest.json'))],['public_context.bin',await transfer(artifact.publicContext.file)]]),keys:{profileId:artifact.keys.profileId,keyIdentity:artifact.keys.keyIdentity}});
+          await batchArtifact(name,{transfers:(await exportTree(profile)).transfers.map(([n,t])=>[artifact.keys.profileId+'/'+n,t])
+            .concat([['public_context.bin',await transfer(artifact.publicContext.file)]]),keys:{profileId:artifact.keys.profileId,keyIdentity:artifact.keys.keyIdentity}});
         }else if(name==='runner'){
-          // Owner keeps the live SK/PK; the exported runner contains the exact
-          // same evaluation context. Remove this duplicate before host export.
-          const runnerManifest=await readJSON(artifact.manifest);
-          const profile=await keyDirectory.getDirectoryHandle(runnerManifest.profileId);
-          await(await profile.getDirectoryHandle('public')).removeEntry('eval_context.bin');
+          await batchMetric('provision-timings',artifact.timings);
+          // Evaluation material was deployed once by the keys hook; this task exports only a reference.
           await batchArtifact(name,await exportTree(artifact.directory));
           // Native transport now owns the committed runner bundle.
           for await(const entry of artifact.directory.values())await artifact.directory.removeEntry(entry.name,{recursive:entry.kind==='directory'});

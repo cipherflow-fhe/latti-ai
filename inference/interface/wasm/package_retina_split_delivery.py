@@ -98,6 +98,8 @@ def main():
         copy(accepted / name, 'fixture/' + name)
     copy(accepted / 'keys/public_context.bin', 'fixture/public_context.bin')
     copy(key_source / 'manifest.json', f'fixture/test-keys/{profile}/manifest.json')
+    if (key_source / 'public/manifest.json').exists():
+        copy(key_source / 'public/manifest.json', f'fixture/test-keys/{profile}/public/manifest.json')
     for ref in key_manifest['artifacts']:
         if ref['path'] not in ('public/eval_context.bin', 'secret/full_context.bin'):
             raise ValueError('Unexpected test key artifact')
