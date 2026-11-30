@@ -58,11 +58,45 @@ Provision 按当前 slot 向量需要的索引读取 H5，每次最多读取 327
 
 `setup()` 返回的 `evaluationContext: {directory, manifest}` 是独立公共部署产物，位于 `keys/<profileId>/public/`：仅含 `eval_context.bin` 和公开 `manifest.json`，后者绑定 `profileId`、`keyIdentity`、字节数（十进制字符串）及 SHA-256。评估上下文直接生成在此目录，不额外复制；`fullContext` 仍在独立 secret 目录，不向 Runner 交付。部署目录由调用方持久保存/上传一次，同一 profile 和同一密钥身份的多个任务可复用。
 
-`provisionRunner()` 直接写参数密文和参数 manifest，同步计算 SHA-256，保留全部 slot 自解密验证。Runner 包包含小文件 `evaluation_context.json`，从受校验的密钥 manifest 绑定已部署的评估上下文，**不包含 eval_context.bin，不打开或遍历它**。返回 `evaluationContext` 引用及 `timings.evaluationContextReferenceMs`、`parameterEncryptionWriteHashMs`、`totalMs`；兼容字段 `evaluationContextCopyValidationMs` 恒为 0。引用提交成功不表示部署文件当前完整，不能据此开始可信计算。
+`provisionRunner()` 直接写参数密文和参数 manifest，同步计算 SHA-256。Runner 包包含小文件 `evaluation_context.json`，从受校验的密钥 manifest 绑定已部署的评估上下文，**不包含 eval_context.bin，不打开或遍历它**。返回 `evaluationContext` 引用及 `timings.evaluationContextReferenceMs`、`parameterEncryptionWriteHashMs`、`totalMs`；兼容字段 `evaluationContextCopyValidationMs` 恒为 0。引用提交成功不表示部署文件当前完整，不能据此开始可信计算。
 
 native `InferenceRunner(taskDirectory, useGPU, device, evaluationDirectory)` 显式接收公共部署目录；命令行使用 `--evaluation-directory /shared/evaluation-directory`。Runner 对比任务引用和部署 manifest 的 profile/身份/大小/哈希，读取文件进入原有反序列化缓冲区的同时增量计算 SHA-256；哈希失败立即拒绝，成功后反序列化并核对实际公钥身份，再允许推理。不会为校验额外读盘一遍；后续样本复用已加载 context。新的引用包必须提供部署目录，旧的自包含 native 包仍可读取。独立部署必须先完整接收并提交，再对外提供；权限、传输和可信 manifest 发布由集成方管理。
 
-setup 返回 `timings.generationWriteHashMs`、`totalMs`。以上组合计时包含写入和同步哈希，不声称是纯密码计算时间。
+setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs`、`finalizationMs`（收尾/manifest提交）和 `totalMs`。以上组合计时包含写入和同步哈希，不声称是纯密码计算时间。
+
+参数加密生产路径只做 Encode → 公钥 Encrypt → 序列化，不执行逐密文解密、Decode 或全部 slot 比较，也不提供自校验开关。参数 manifest 不再生成 `verified_count`、`encoding_max_abs_error`，计时不再生成 `verifyMs`。独立单元测试仍用测试私钥验证参数数值；端到端验收仍比较全部模型输出，要求最大绝对误差 `<0.1`。模型方持有的私钥仅用于最终结果解密，不传给参数计算 Worker。
+
+## setup 的 residual/bootstrapping Galois-key 并行
+
+`setup({setupWorkers: 1 | 2 | 4})` 默认为 4，支持对 residual 和 bootstrapping Galois keys 使用 2/4 个独立 Go WASM 生成 Worker。该选项与 `provisionRunner().parameterWorkers` 独立，参数加密默认仍为 4。
+
+协调 Worker 只生成一套模型方 SK/PK 和一套 bootstrapping 临时密钥。residual 和 bootstrapping Galois keys 依次交给同一个 Worker 池，阶段切换时重新导入对应参数与秘密，避免同时保留两组 Worker。residual 阶段共享模型方 SK，bootstrapping 阶段共享同一临时秘密；Worker 使用独立 KeyGenerator 和随机源，不能分别重采样不同秘密后拼接。residual 重线性化键及 ring-swap/dense/sparse 切换键保留串行与分项计时。bootstrap 池在共同 skN2 确定后、切换键生成前启动，同时生成 bootstrap 重线性化键与首批 Galois keys；随后按原 wire 顺序写入。提前启动不额外创建 Worker，重线性化键与 Galois keys 共享同一 skN2，密钥数量、格式和 profile 保持不变。生成 Worker 需要秘密材料，这一点与仅持公钥的参数加密 Worker 不同；秘密不写临时文件、不进入公开部署、不记日志，结束/失败/取消时终止 Worker。
+
+每个生成 Worker 同时最多保留一把压缩键，返回不超过 1MiB 的 transferable 分块，由协调 Worker 按原 key plan 顺序写同一个 eval 文件。协调 Worker 在写入中同步计算完整 SHA-256，写盘与哈希均完成后才提交 manifest。生成 Worker 不重复计算逐键哈希，不汇集整个 key set 或另写完整临时 eval。待写键/分块窗口受 Worker 数限制；原压缩格式、前置长度、profile、完整评估键计划与 native reader 保持兼容。
+
+`setup().timings.detail.pool` 记录 Worker 数、初始化耗时、各 Worker 完成键数、生成/打包累计耗时、峰值在途键数和分块大小；`pool.phases.residual/bootstrap` 分别统计两个阶段；bootstrap 的完成数包含重线性化键，`crypto.relinearizationGenerationMs` 单列它的生成工作时间。`bootstrapRelinearizationCopyHashMs` 记录协调端读取/落盘该键的墙钟时间。`residualParallelCopyHashMs`、`bootstrapParallelCopyHashMs` 表示对应阶段的流式传输、写盘、哈希及等待墙钟。`detail.hashMs` 记录协调端增量 SHA-256 执行时间。各项存在重叠，不能直接相加。
+
+使用 `LATTI_SETUP_WORKERS=1|2|4 LATTI_SETUP_ROOT=/tmp/retina-setup-check CHROME_PATH=/path/to/chromium node tests/setup-refresh.mjs` 可复用已验收的 Retina split/prefix，重新执行 setup、参数加密、输入加密、真实 native GPU、WASM 解密和独立完整模型对照。`LATTI_PARAMETER_SOURCE` 指向原验收目录。新密钥要求输入和参数重新加密，不能复用历史密文。
+
+`detail.evaluationWallMs` 和 `fullWallMs` 分别记录公开评估文件和私有文件的完整阶段墙钟。每个阶段用 `HashMs`、`InputWaitMs`、`OutputWaitMs`、`ActiveMs` 四项互斥拆分，四项之和等于对应 `WallMs`。`ActiveMs` 包含协调端密钥生成、序列化与复制；`InputWaitMs` 包含等待生成 Worker 的输入块；`OutputWaitMs` 包含 JS 写盘/flush/close、池初始化与事件交接，不能全称为磁盘时间。原 `evaluationGenerationSerializationMs` 保留兼容口径，等于 `evaluationActiveMs + evaluationInputWaitMs`。
+
+`pool.phases.residual/bootstrap.wallMs` 从各阶段首批任务启动计到最后一把键消费结束，bootstrap 包含与切换键生成的重叠。`lanes[i]` 分别记录每个 Worker 的 `generationMs`、`packingMs`、`outputWaitMs` 等累计值。等待包含协调端哈希/写盘与按顺序消费造成的背压，不能算作密码生成时间；跨 Worker/阶段及协调端计时均不能直接相加。默认计时不增加逐key日志或完整key缓存。
+
+公开评估上下文和私有密钥文件均使用 Go 标准库增量计算完整 SHA-256，与原始流式写入同步完成。
+
+## 参数加密计时与并行
+
+`setup({chunkBytes, ioMode})` 与 `provisionRunner({..., chunkBytes, ioMode, parameterWorkers})` 默认使用 `chunkBytes: 1048576`、`ioMode: 'auto'`；provision 默认 `parameterWorkers: 4`。对比诊断可选 65536、`'async'` 和 1 个 Worker；`parameterWorkers` 另支持 4、8，默认仍为 4。不改变密码参数、密文格式。批量样本数仍由输入清单决定。
+
+输出先在 WASM 内按 1 MiB 聚合，再跨 JS 边界。在 Dedicated Worker 中，OPFS 文件优先使用 `FileSystemSyncAccessHandle`，正确处理短写，成功时 flush/close，失败时清空当前未提交文件并释放句柄；manifest 仍最后提交。OPFS 同步写入本身不提供 WritableStream 的原子替换语义，因此只用于操作拥有的未提交输出，不能覆盖已发布包。普通用户选择目录不支持同步句柄时回退 `createWritable()`，权限和磁盘错误直接传播，不用回退掩盖错误。异步回退和同步路径均保留取消、失败清理与已有产物保护。
+
+参数并行使用两个独立 Go WASM Worker，无需 SharedArrayBuffer，按密文分工，同一参数文件中的密文也可同时计算。每个 Worker 仅导入模型方的公钥上下文，独立核对公开文件哈希、profile 与实际公钥身份，不接收私钥或评估文件；完成参数编码与公钥加密。模型参数物化 Worker 串行读取 H5，预取窗口最多与参数 Worker 数相同的结果；协调 Worker 按原顺序写容器、索引与 manifest，并同步哈希。参数计算 Worker 的临时 PK 仅在模型方浏览器内存中，任务结束、取消或失败时终止并释放；不会向数据方或 native Runner 导出私钥。额外 Worker 会增加内存占用，目标机器应按实际 RSS 验收。
+
+`setup().timings.detail` 包含 `keyPairMs`、`evaluationGenerationSerializationMs`、`fullSerializationMs`、`hashMs`、`outputWaitMs` 和 `io`。评估生成与序列化仍为组合计时，已扣除对应输出等待及哈希耗时，不把它称为纯密钥生成时间。
+
+`provisionRunner().timings` 增加 `modelPreparationMs`；`detail` 包含 `materializationMs`、`vectorDecodeMs`、`encodeMs`、`encryptMs`、`ciphertextSerializationMs`、`containerSerializationMs`、`hashMs`、`inputWaitMs`、`outputWaitMs`，以及 JS 的 `io.writeMs/closeMs/inputReadMs/writeChunks/syncFiles/asyncFiles`。双 Worker 的计算分项位于 `detail.pool.crypto`，同时记录启动与公钥导入耗时、各 Worker 完成数量和忙碌时间。`io.inputReadMs` 是等待输入源返回的时间，双 Worker 模式下包括等待计算结果，不能当作磁盘读取耗时。多 Worker 分项是各计算任务耗时之和，可大于墙钟时间；JS I/O、Go 等待及物化存在重叠，不能直接相加。`parameterEncryptionWriteHashMs` 是参数循环墙钟，pool 启动成本计入接口 `totalMs`。
+
+开发性能对比可运行 `LATTI_PARAMETER_BENCHMARK=1 LATTI_BATCH_ROOT=/tmp/retina-parameter-performance CHROME_PATH=/path/to/chromium npm run test:batch`。该入口在同一任务和同一套密钥上依次测量 64 KiB/async/单 Worker、1 MiB/OPFS/单 Worker，并用默认四 Worker 参数包执行真实 native GPU 与批量解密；分项和 RSS 分别保存。前两次仅用于性能测量，其产物随后删除；实际 native 数值验收对应最后一个包。
 
 ## 默认主流程：Retina 十样本原图批量验收
 
@@ -93,7 +127,7 @@ setup 返回 `timings.generationWriteHashMs`、`totalMs`。以上组合计时包
 
 `runPrefix()` 对每个样本校验名称、shape、axes、CSV 内容，依次写 `run/cases/<case_id>/sample_manifest.json` 和 crossing CSV，最后提交 `run_manifest.json`。新 schema `latti-ai.prefix-run.v2` 保存 split/prefix hash、全部 case ID 和逐样本 manifest hash；原单样本格式仍可读取。批量加密同时校验完整 case 集合和每份 crossing hash。批次是逐样本串行调度，ONNX batch 维仍为 `N=1`，不把十份图像合并成一个大张量。
 
-`public_context.bin` 与 `eval_context.bin` 用途不同：前者只用于数据方加密；后者含评估密钥，由 native Runner 使用。公钥导入拒绝 full/eval 包、错误参数、截断和尾随数据，并清除当前客户端原有私钥/解密器。只导入公钥的客户端不能解密、不能执行需要私钥自校验的参数 provision。生产私钥只保留在模型方。
+`public_context.bin` 与 `eval_context.bin` 用途不同：前者只用于数据方加密；后者含评估密钥，由 native Runner 使用。公钥导入拒绝 full/eval 包、错误参数、截断和尾随数据，并清除当前客户端原有私钥/解密器。只导入公钥的客户端不能解密；参数编码加密仅需公钥。`provisionRunner()` 的部署引用仍由持有模型方密钥 manifest 的会话组装。生产私钥只保留在模型方。
 
 独立 prefix 仅含 `model.onnx`、必要外部权重、`prefix.json` 和产物 manifest，不含 suffix、完整原模型、样本或私钥。导出以 1 MiB 分块落盘；执行按 offset/length 读取当前节点所需权重，复用原有执行器。`ratio='0'` 没有 prefix，`exportPrefix()` 会明确报错。所有 WASM API 和交接 schema 通用，不含 Retina 专用接口名称。
 
@@ -169,6 +203,16 @@ python3 tests/shared-evaluation-native.py \
 ```
 
 该回归使用真实 native 入口验证缺失、截断、同长度损坏和身份/profile/哈希绑定错误在推理前被拒绝。
+
+参数加密代码单独变更时，可复用已通过的编译任务、密钥和输入密文做刷新验收：
+
+```sh
+LATTI_PARAMETER_SOURCE=/tmp/已通过的完整验收目录 \
+LATTI_PARAMETER_ROOT=/tmp/parameter-refresh \
+CHROME_PATH=/path/to/chromium node tests/parameter-refresh.mjs
+```
+
+该入口实际重新生成参数包并执行 native GPU、WASM 批量解密与完整 ONNX/sklearn 比较；复用预处理/prefix/编译/输入密文，不生成新密钥，也不回放旧结果密文。当前刷新后处理/oracle 使用 Retina 十样本夹具，WASM 生产 API 保持通用。 可设置 `LATTI_PARAMETER_WORKERS=1|2|4|8` 测试不同参数 Worker 数；`provision-parameters` 与 `export-runner` 单独采样，导出等待不计入 provision 的峰值内存。对比峰值时每组使用新的浏览器进程，保持相同任务、密钥、1MiB/OPFS及无slot自校验配置。
 
 `test:batch` 为同义入口，`test:retina-delivery` 为 `test:delivery` 同义入口。历史六模型单样本诊断保留在 `test:legacy-model-workflow -- --models bert,vit,retina,imagenet,yolov5,cifar10 --modes input,parameter`；它不替代原图批量验收。
 

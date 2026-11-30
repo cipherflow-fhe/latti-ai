@@ -259,7 +259,7 @@ BERT split RSS 下降约 66.3%，Pyodide 最大容量由 3076128768 bytes 降至
 默认原始输入为 Retina `demo_10/dataset` 的十份眼底、disk、lesion 图像和原始 XLSX 指标。可信 `preprocess.js` 生成三个输入目录及 `inputs.json.samples[]`；label 仅供后处理，不进入 prefix/suffix。ONNX batch 维为 N=1，批次逐样本串行调度，不合并成 N=10 大张量。首样本用于 split=0.9 的接口/明文等价检查；suffix high/low-level 只编译一次。
 
 1. 模型方一次 `setup()` 生成同一 SK/PK 对及评估上下文。密钥生成和参数加密分别计时，后续复用。
-2. `exportPublicContext()` 输出裸 CKKSCTX1 公共参数/PK envelope，两项 evaluation-key present 标志均为 false，不含 full/SK 外层容器。`importPublicContext()` 按可信 profile 校验长度、参数、键维度、EOF；拒绝 full、eval、截断及尾随内容。导入开始即清除原 SK、decryptor 和旧 PK，失败不恢复私钥能力。公钥导入后只能加密，不能解密或执行要求私钥自校验的参数 provision。
+2. `exportPublicContext()` 输出裸 CKKSCTX1 公共参数/PK envelope，两项 evaluation-key present 标志均为 false，不含 full/SK 外层容器。`importPublicContext()` 按可信 profile 校验长度、参数、键维度、EOF；拒绝 full、eval、截断及尾随内容。导入开始即清除原 SK、decryptor 和旧 PK，失败不恢复私钥能力。公钥导入后只能加密，不能解密；参数编码加密仅需公钥，Runner部署引用仍由模型方上下文组装。
 3. 模型方 `exportPrefix()` 生成独立 prefix；数据方只取得该产物、公共任务配置/输入 contract、公钥 context。`runPrefix()` 不接受完整 split。权重按当前节点 offset/length 读取，使用原有执行器，逐样本落盘。
 4. `latti-ai.prefix-run.v2` 保存 split/prefix SHA-256、完整 case 集合、逐样本 manifest SHA-256 和耗时。每个 `run/cases/<case_id>/` 保存 crossing CSV 和公开路由。旧单样本 inputs manifest 与根 sample_manifest.json 保留兼容。
 5. 新参数模式默认 `input_mode=client_ciphertext`、`parameter_mode=encrypted_offline`。输入/参数均用同一个模型方 PK 加密；`encryptBatch({mode:'server',inputDirectories,run})` 验证精确样本集合、shape/dtype/representation 和 crossing 内容 hash，串行生成输入密文 ZIP。显式 plaintext 历史任务仍可执行，但不计为本节验收。
@@ -277,8 +277,18 @@ BERT split RSS 下降约 66.3%，Pyodide 最大容量由 3076128768 bytes 降至
 
 ## 11. 恢复计时与单遍写入更新（2026-11-30）
 
-默认批量链路保持样本数由输入manifest决定。密钥恢复默认只校验/恢复SK/PK，评估上下文延后到实际Runner导出时验证；返回分项timings与deferred/verified状态。调用方可显式使用 `restore({evaluationContext:'verify'})` 或 `validateEvaluationContext()` 完整验证评估文件。
+默认批量链路保持样本数由输入manifest决定。密钥恢复默认只校验/恢复SK/PK，评估上下文延后到native Runner实际加载时验证；返回分项timings与deferred/verified状态。调用方可显式使用 `restore({evaluationContext:'verify'})` 或 `validateEvaluationContext()` 完整验证评估文件。
 
-setup/provision直接写最终文件并在Go流中增量计算SHA-256，不再为生成的keys/参数创建完整临时副本后复制或重新读盘计算hash。密钥流通过已知布局写最终前置长度，输出字节格式不变。setup在独立public目录直接生成eval并写公开部署manifest；Runner导出只写绑定profile/身份/大小/SHA-256的evaluation_context.json引用，不读取eval。native Runner显式接收部署目录，同一次文件读取同步哈希，反序列化后验证实际公钥身份；缺失/篡改/错误身份不得执行推理。manifest最后提交，直接输出异常清理保留pending恢复标记。参数slot自解密验证、同一SK/PK、GPU runtime_lazy输入与参数双密文模式均保持。
+setup/provision直接写最终文件并在Go流中增量计算SHA-256，不再为生成的keys/参数创建完整临时副本后复制或重新读盘计算hash。密钥流通过已知布局写最终前置长度，输出字节格式不变。setup在独立public目录直接生成eval并写公开部署manifest；Runner导出只写绑定profile/身份/大小/SHA-256的evaluation_context.json引用，不读取eval。native Runner显式接收部署目录，同一次文件读取同步哈希，反序列化后验证实际公钥身份；缺失/篡改/错误身份不得执行推理。manifest最后提交，直接输出异常清理保留pending恢复标记。参数数值验证移至独立测试与端到端验收；同一密钥身份、GPU runtime_lazy输入与参数双密文模式保持。
 
 验收覆盖Retina split=0.9 原图批量完整链路、一次setup、key-only/strict恢复计时、仅公钥输入加密、参数包独立hash及slot覆盖、真实native GPU推理和WASM批量解密全部输出；与11月27日基线比较时间及RSS，不将组合写盘/哈希时间解释为纯加密计算。报告保存在latti-ai-reports，产物在/tmp。
+
+
+### 参数性能验收（2026-11-30）
+
+默认参数加密采用四个独立WASM Worker，参数只编码和公钥加密，生产路径不再解密/Decode自检；主Worker保证参数顺序、signature level/scale、native格式与同步SHA-256。OPFS输出默认1MiB聚合+同步访问句柄，外部目录异步回退。完整说明及细分计时见WASM README。
+
+Retina split=0.9、stride=[16,16]、公钥输入与参数加密的同一轮验收依次测64KiB/async/单Worker、1MiB/OPFS/单Worker、1MiB/OPFS/双Worker。使用同一套模型方密钥和同一份任务；最后一个包必须执行真实native GPU runtime_lazy并解密全部输出，max_abs<0.1。前两个包仅作性能测量，不能假称已native验收。独立记录各阶段RSS、参数文件/密文数量、完整文件SHA-256、pool启动开销及两个Worker的实际任务数量；数据并行耗时之和不作为墙钟时间。
+
+
+生产参数加密已移除全部slot自解密校验及对应manifest/计时字段；两个计算Worker只导入PK。独立测试保留参数数值比较，真实native GPU端到端验收必须覆盖全部模型输出且max_abs<0.1。可复用已经验收的split=0.9编译产物、同一套密钥与输入密文，只重跑变更的参数加密→native GPU→WASM解密链路；报告必须清楚标注复用来源，不能冒称重跑编译/预处理。
