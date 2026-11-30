@@ -84,11 +84,15 @@ func call(_ js.Value, args []js.Value) (result any) {
 			stream, err = client.StartSetup()
 		case "provision":
 			stream, err = client.StartProvision([]byte(args[2].String()))
-		case "sha256":
+		case "sha256", "copy":
 			var size uint64
 			size, err = strconv.ParseUint(args[3].String(), 10, 64)
 			if err == nil {
-				stream = core.StartSHA256(size)
+				if args[1].String() == "copy" {
+					stream = core.StartCopy(size)
+				} else {
+					stream = core.StartSHA256(size)
+				}
 			}
 		case "encrypt", "decrypt", "restore", "import-public":
 			var size uint64
@@ -132,7 +136,7 @@ func call(_ js.Value, args []js.Value) (result any) {
 			event, err = stream.Next(ack)
 		}
 		if err == nil {
-			data = map[string]any{"type": event.Type, "outputId": event.OutputID, "offset": event.Offset, "bytes": event.Bytes, "sourceId": event.SourceID, "maxBytes": event.MaxBytes, "role": event.Role, "format": event.Format}
+			data = map[string]any{"type": event.Type, "outputId": event.OutputID, "offset": event.Offset, "bytes": event.Bytes, "sourceId": event.SourceID, "maxBytes": event.MaxBytes, "role": event.Role, "format": event.Format, "sha256": event.SHA256}
 			if event.Data != nil {
 				data.(map[string]any)["chunk"] = byteArray(event.Data)
 			}

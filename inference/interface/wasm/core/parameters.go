@@ -30,6 +30,17 @@ func StartSHA256(size uint64) *OutputStream {
 	})
 }
 
+// StartCopy hashes the same bounded input bytes it writes, with no second read.
+func StartCopy(size uint64) *OutputStream {
+	return startOutput(func(stream *OutputStream) error {
+		source := &inputSource{stream: stream, id: "bytes", size: size}
+		return stream.output("copy", func(sink clientcontext.Sink) (uint64, error) {
+			n, err := io.CopyBuffer(sink, source, make([]byte, 1024*1024))
+			return uint64(n), err
+		})
+	})
+}
+
 type parameterArgument struct {
 	ID    string  `json:"id"`
 	Type  string  `json:"type"`

@@ -37,7 +37,7 @@ export async function copyFile(source,target,check=()=>{}) {
 
 // Only the current chunk crosses the Go/JS boundary. Disk completion is the
 // acknowledgement, including patch writes and source reads.
-export async function pump(core,operation,args,directory,sources,check,progress) {
+export async function pump(core,operation,args,directory,sources,check,progress,{target,requireSHA256=false}={}) {
   const outputs=new Map(),operationId=core('start',operation,...args).data;
   let active=true,ack='',input,eof;
   try {
@@ -56,7 +56,7 @@ export async function pump(core,operation,args,directory,sources,check,progress)
           eof=offset+BigInt(input.byteLength)===BigInt(await source.size);
         } else if(event.type==='begin-output') {
           if(outputs.has(event.outputId)) throw new Error('Duplicate output');
-          const handle=await directory.getFileHandle(safeName(event.outputId)+'.part',{create:true});
+          const handle=target?await target(event.outputId):await directory.getFileHandle(safeName(event.outputId)+'.part',{create:true});
           outputs.set(event.outputId,{handle,writer:await handle.createWritable(),bytes:0n});
         } else if(event.type==='write-chunk'||event.type==='write-at') {
           const out=outputs.get(event.outputId),offset=BigInt(event.offset),chunk=event.chunk;
@@ -72,6 +72,8 @@ export async function pump(core,operation,args,directory,sources,check,progress)
         } else if(event.type==='end-output') {
           const out=outputs.get(event.outputId);
           if(!out?.writer||BigInt(event.bytes)!==out.bytes) throw new Error('Final output length mismatch');
+          if(requireSHA256&&!/^[a-f0-9]{64}$/.test(event.sha256||''))throw new Error('Missing streaming output SHA-256');
+          out.sha256=event.sha256||undefined;
           await out.writer.close();out.writer=null;
           if(BigInt((await out.handle.getFile()).size)!==out.bytes) throw new Error('Closed output length mismatch');
         } else throw new Error('Unknown streaming event');

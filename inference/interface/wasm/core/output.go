@@ -2,8 +2,11 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"strconv"
 
@@ -23,6 +26,7 @@ type OutputEvent struct {
 	MaxBytes int
 	Role     string
 	Format   string
+	SHA256   string
 }
 
 // OutputStream permits exactly one unacknowledged event. The producer cannot
@@ -123,9 +127,11 @@ func (s *OutputStream) next(ack inputAck) (OutputEvent, error) {
 func (s *OutputStream) Cancel() { s.cancel() }
 
 type outputSink struct {
-	stream *OutputStream
-	id     string
-	pos    uint64
+	stream  *OutputStream
+	id      string
+	pos     uint64
+	hash    hash.Hash
+	patched bool
 }
 
 func (w *outputSink) Write(data []byte) (int, error) {
@@ -138,6 +144,9 @@ func (w *outputSink) Write(data []byte) (int, error) {
 		if err := w.stream.emit(OutputEvent{Type: "write-chunk", OutputID: w.id, Offset: strconv.FormatUint(w.pos, 10), Data: data[:n]}); err != nil {
 			return total, err
 		}
+		if w.hash != nil {
+			w.hash.Write(data[:n])
+		}
 		w.pos += uint64(n)
 		total += n
 		data = data[n:]
@@ -149,6 +158,7 @@ func (w *outputSink) Patch(offset uint64, data []byte) error {
 	if offset > w.pos || uint64(len(data)) > w.pos-offset || len(data) > clientcontext.MaxChunkBytes {
 		return fmt.Errorf("patch outside reserved output")
 	}
+	w.patched = true
 	return w.stream.emit(OutputEvent{Type: "write-at", OutputID: w.id, Offset: strconv.FormatUint(offset, 10), Data: data})
 }
 
@@ -167,7 +177,7 @@ func (s *OutputStream) output(id string, write func(clientcontext.Sink) (uint64,
 	if err := s.emit(OutputEvent{Type: "begin-output", OutputID: id, Role: role, Format: format}); err != nil {
 		return err
 	}
-	w := &outputSink{stream: s, id: id}
+	w := &outputSink{stream: s, id: id, hash: sha256.New()}
 	n, err := write(w)
 	if err != nil {
 		return err
@@ -175,5 +185,9 @@ func (s *OutputStream) output(id string, write func(clientcontext.Sink) (uint64,
 	if n != w.pos {
 		return fmt.Errorf("output length mismatch")
 	}
-	return s.emit(OutputEvent{Type: "end-output", OutputID: id, Bytes: strconv.FormatUint(n, 10)})
+	digest := ""
+	if !w.patched {
+		digest = hex.EncodeToString(w.hash.Sum(nil))
+	}
+	return s.emit(OutputEvent{Type: "end-output", OutputID: id, Bytes: strconv.FormatUint(n, 10), SHA256: digest})
 }

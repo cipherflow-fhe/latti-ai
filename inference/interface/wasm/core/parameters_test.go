@@ -2,7 +2,9 @@ package core
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"strconv"
@@ -66,6 +68,10 @@ func TestProvisionStreamsSignatureLevelsScalesAndNativeContainers(t *testing.T) 
 			}
 			outputs[event.OutputID].Write(event.Data)
 		case "end-output":
+			digest := sha256.Sum256(outputs[event.OutputID].Bytes())
+			if event.SHA256 != hex.EncodeToString(digest[:]) {
+				t.Fatal("parameter output hash differs", event.OutputID)
+			}
 		default:
 			t.Fatal(event.Type, event.Err)
 		}

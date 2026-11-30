@@ -43,3 +43,26 @@ test('a committed default output survives a subsequent client startup; incomplet
   try{await cleanupOrphanJobs();assert.deepEqual(removed,['interrupted']);}
   finally{Object.defineProperty(globalThis,'navigator',{configurable:true,value:original});}
 });
+
+test('streaming pump writes directly to the selected target and retains its final SHA-256',async()=>{
+  const {pump}=await import('../src/io.js');
+  const events=[{type:'begin-output',outputId:'eval'},
+    {type:'write-chunk',outputId:'eval',offset:'0',chunk:new Uint8Array([1,2,3])},
+    {type:'end-output',outputId:'eval',bytes:'3',sha256:'a'.repeat(64)},{type:'done'}];
+  let opened=0,closed=0;const writes=[];
+  const handle={createWritable:async()=>{opened++;return {write:async bytes=>writes.push([...bytes]),close:async()=>closed++,abort:async()=>{}};},getFile:async()=>({size:3})};
+  const core=operation=>({data:operation==='start'?'id':events.shift()});
+  const outputs=await pump(core,'setup',[],{getFileHandle(){throw Error('Unexpected intermediate file');}},{},()=>{},()=>{},
+    {target:async id=>{assert.equal(id,'eval');return handle;},requireSHA256:true});
+  assert.equal(opened,1);assert.equal(closed,1);assert.deepEqual(writes,[[1,2,3]]);
+  assert.equal(outputs.get('eval').sha256,'a'.repeat(64));assert.equal(outputs.get('eval').handle,handle);
+});
+
+test('streaming pump rejects a missing final digest before publishing output',async()=>{
+  const {pump}=await import('../src/io.js');let aborted=false;
+  const events=[{type:'begin-output',outputId:'eval'},{type:'end-output',outputId:'eval',bytes:'0'}, {type:'error'}];
+  const core=operation=>({data:operation==='start'?'id':events.shift()});
+  const handle={createWritable:async()=>({abort:async()=>{aborted=true;},close:async()=>{throw Error('Published invalid output');}})};
+  await assert.rejects(pump(core,'setup',[],{}, {},()=>{},()=>{},{target:async()=>handle,requireSHA256:true}),/Missing streaming output/);
+  assert.equal(aborted,true);
+});
