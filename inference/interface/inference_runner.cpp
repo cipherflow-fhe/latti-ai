@@ -237,8 +237,12 @@ ExecutorFunc create_multiplexed_conv_mask_executor(std::shared_ptr<InitInference
 
 }  // namespace
 
-InferenceRunner::InferenceRunner(const std::string& runner_dir, bool use_gpu, int gpu_device)
-    : runner_dir_(runner_dir), use_gpu_(use_gpu), gpu_device_(gpu_device) {}
+InferenceRunner::InferenceRunner(const std::string& runner_dir,
+                                 bool use_gpu,
+                                 int gpu_device,
+                                 const std::string& evaluation_directory)
+    : runner_dir_(runner_dir), evaluation_directory_(evaluation_directory), use_gpu_(use_gpu), gpu_device_(gpu_device) {
+}
 
 InferenceRunner::~InferenceRunner() = default;
 
@@ -387,8 +391,35 @@ bool InferenceRunner::use_periodic_multiplexed_input(const std::string& name, co
 void InferenceRunner::load() {
     read_configuration();
 
-    const Bytes eval_context = read_binary_file(runner_dir_ / "eval_context.bin");
-    eval_context_ = std::make_unique<fhe::CkksContext>(fhe::CkksContext::deserialize(eval_context));
+    const auto load_start = std::chrono::steady_clock::now();
+    const auto reference_path = runner_dir_ / "evaluation_context.json";
+    const bool shared = std::filesystem::exists(reference_path);
+    json reference;
+    if (shared) {
+        reference = read_json(reference_path.string());
+        const auto manifest = read_json((runner_dir_ / "manifest.json").string());
+        if (manifest.at("state") != "committed" || manifest.at("profileId") != reference.at("profileId") ||
+            manifest.at("keyIdentity") != reference.at("keyIdentity"))
+            throw std::runtime_error("Runner evaluation context binding differs");
+    } else if (!evaluation_directory_.empty()) {
+        throw std::runtime_error("Shared deployment requires a Runner evaluation reference");
+    }
+    const Bytes eval_context = shared ? read_deployed_evaluation_context(evaluation_directory_, reference) :
+                                        read_binary_file(runner_dir_ / "eval_context.bin");
+    const auto read_end = std::chrono::steady_clock::now();
+    auto context = std::make_unique<fhe::CkksContext>(fhe::CkksContext::deserialize(eval_context));
+    if (shared && sha256_bytes(context->public_key().serialize()) != reference.at("keyIdentity").get<std::string>())
+        throw std::runtime_error("Evaluation context public key identity differs");
+    eval_context_ = std::move(context);
+    std::cout << "[Runner] Evaluation context: "
+              << json(
+                     {{"shared", shared},
+                      {"bytes", eval_context.size()},
+                      {"read_hash_ms", std::chrono::duration<double, std::milli>(read_end - load_start).count()},
+                      {"deserialize_identity_ms",
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - read_end).count()}})
+                     .dump()
+              << std::endl;
     n_slots_ = eval_context_->parameter().max_slots();
     if (task_config_.value("mat_pack_style", std::string()) == "par_block_col_major") {
         public_matrix_layers_ = std::make_shared<InitInferenceProcess>(runner_dir_.string(), false);

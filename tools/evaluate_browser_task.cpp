@@ -16,7 +16,7 @@
 
 int main(int argc, char* argv[]) {
     try {
-        std::string task, mode, evaluation_context, output, batch_manifest, output_directory;
+        std::string task, mode, evaluation_context, output, batch_manifest, output_directory, evaluation_directory;
         bool gpu = false;
         int device = 0;
         std::map<std::string, std::string> inputs;
@@ -33,6 +33,8 @@ int main(int argc, char* argv[]) {
                 task = value;
             else if (flag == "--mode")
                 mode = value;
+            else if (flag == "--evaluation-directory")
+                evaluation_directory = value;
             else if (flag == "--eval-context")
                 evaluation_context = value;
             else if (flag == "--output")
@@ -100,7 +102,7 @@ int main(int argc, char* argv[]) {
             if (std::filesystem::exists(output_directory))
                 throw std::runtime_error("Batch output directory must be new");
             std::filesystem::create_directories(output_directory);
-            InferenceRunner runner(task, gpu, device);
+            InferenceRunner runner(task, gpu, device, evaluation_directory);
             runner.load();
             json records = json::array();
             for (const auto& sample : samples) {
@@ -143,7 +145,7 @@ int main(int argc, char* argv[]) {
                 ciphertexts.emplace(name, read_binary_file(file));
             result = server.evaluate(ciphertexts);
         } else if (mode == "server_provisioned_runner") {
-            InferenceRunner runner(task, gpu, device);
+            InferenceRunner runner(task, gpu, device, evaluation_directory);
             runner.load();
             result = runner.evaluate_inputs(inputs);
         } else

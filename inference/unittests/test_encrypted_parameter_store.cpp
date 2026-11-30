@@ -167,3 +167,43 @@ TEST_CASE("manifest contracts reject geometry, level, shape and scale mismatches
     manifest["arguments"]["densew_fc"].erase("scale");
     REQUIRE_NOTHROW(validate_parameter_manifest(manifest, {{"offline", {sig}}}, graph));
 }
+
+TEST_CASE("shared evaluation deployment binds identity and hashes the consumed bytes", "[evaluation_deployment]") {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("latti-eval-deployment-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::filesystem::remove_all(path);
+        }
+    } cleanup{root};
+    const Bytes bytes{'a', 'b', 'c'};
+    REQUIRE(sha256_bytes(bytes) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const json reference = {{"schema", "latti-ai.evaluation-context.v1"},
+                            {"state", "committed"},
+                            {"profileId", std::string(64, 'a')},
+                            {"keyIdentity", std::string(64, 'b')},
+                            {"file", "eval_context.bin"},
+                            {"bytes", "3"},
+                            {"sha256", sha256_bytes(bytes)}};
+    std::ofstream(root / "manifest.json") << reference;
+    write_binary_file(root / "eval_context.bin", bytes);
+    REQUIRE(read_deployed_evaluation_context(root, reference) == bytes);
+    REQUIRE_THROWS(read_deployed_evaluation_context({}, reference));
+    for (const auto* field : {"profileId", "keyIdentity", "bytes", "sha256"}) {
+        auto invalid = reference;
+        invalid[field] = field == std::string("bytes") ? "4" : std::string(64, 'c');
+        REQUIRE_THROWS(read_deployed_evaluation_context(root, invalid));
+    }
+    auto invalid = reference;
+    invalid["file"] = "../eval_context.bin";
+    REQUIRE_THROWS(read_deployed_evaluation_context(root, invalid));
+    write_binary_file(root / "eval_context.bin", Bytes{'a', 'b', 'd'});
+    REQUIRE_THROWS(read_deployed_evaluation_context(root, reference));
+    write_binary_file(root / "eval_context.bin", Bytes{'a', 'b'});
+    REQUIRE_THROWS(read_deployed_evaluation_context(root, reference));
+    std::filesystem::remove(root / "eval_context.bin");
+    REQUIRE_THROWS(read_deployed_evaluation_context(root, reference));
+}

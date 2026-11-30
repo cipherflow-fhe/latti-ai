@@ -35,7 +35,10 @@ namespace fhe = fhe_ops_lib;
 
 class InferenceRunner {
 public:
-    explicit InferenceRunner(const std::string& runner_dir, bool use_gpu = false, int gpu_device = 0);
+    explicit InferenceRunner(const std::string& runner_dir,
+                             bool use_gpu = false,
+                             int gpu_device = 0,
+                             const std::string& evaluation_directory = "");
     ~InferenceRunner();
 
     InferenceRunner(const InferenceRunner&) = delete;
@@ -51,6 +54,7 @@ public:
 
 private:
     std::filesystem::path runner_dir_;
+    std::filesystem::path evaluation_directory_;
     bool use_gpu_;
     int gpu_device_;
 

@@ -25,6 +25,9 @@
 #include "util.h"
 
 Bytes read_binary_file(const std::filesystem::path& path);
+// Read once into the deserialization buffer, hashing each chunk as it is read.
+Bytes read_deployed_evaluation_context(const std::filesystem::path& directory, const json& reference);
+std::string sha256_bytes(const Bytes& bytes);
 void write_binary_file(const std::filesystem::path& path, const Bytes& bytes);
 
 void write_named_bytes_bundle(const std::filesystem::path& path, const std::map<std::string, Bytes>& values);
