@@ -1,3 +1,4 @@
+import {openFileWriter} from './file-writer.js';
 import {fileSource, MAX_CHUNK_BYTES} from './zip.js';
 
 export const fileOf=async value=>value.kind==='file'?value.getFile():value;
@@ -37,33 +38,35 @@ export async function copyFile(source,target,check=()=>{}) {
 
 // Only the current chunk crosses the Go/JS boundary. Disk completion is the
 // acknowledgement, including patch writes and source reads.
-export async function pump(core,operation,args,directory,sources,check,progress,{target,requireSHA256=false}={}) {
-  const outputs=new Map(),operationId=core('start',operation,...args).data;
+export async function pump(core,operation,args,directory,sources,check,progress,{target,requireSHA256=false,chunkBytes,ioMode='async',onEvent}={}) {
+  const outputs=new Map(),metrics={inputReadMs:0,writeMs:0,closeMs:0,writeChunks:0,syncFiles:0,asyncFiles:0};
+  const operationId=core('start',operation,...(chunkBytes?[args[0]??'',args[1]??'',String(chunkBytes)]:args)).data;
   let active=true,ack='',input,eof;
   try {
     for(;;) {
       check();
       const result=core('next',operationId,ack,input,eof),event=result.data;
       input=undefined;eof=undefined;ack='';
-      if(event.type==='done') {active=false;return outputs;}
+      if(event.type==='done') {active=false;outputs.timings={...event.timings,io:metrics};return outputs;}
       if(event.type==='error'||event.type==='cancelled') {active=false;throw Object.assign(new Error(event.message||event.type),{code:event.type==='cancelled'?'CANCELLED':'CORE_FAILED'});}
       try {
         if(event.type==='need-input') {
           const source=sources[event.sourceId];
           if(!source||event.maxBytes<1||event.maxBytes>Number(MAX_CHUNK_BYTES)) throw new Error('Invalid input request');
           const offset=BigInt(event.offset);
-          input=await source.readAt(offset,BigInt(event.maxBytes));
+          const mark=performance.now();input=await source.readAt(offset,BigInt(event.maxBytes));metrics.inputReadMs+=performance.now()-mark;
           eof=offset+BigInt(input.byteLength)===BigInt(await source.size);
         } else if(event.type==='begin-output') {
           if(outputs.has(event.outputId)) throw new Error('Duplicate output');
           const handle=target?await target(event.outputId):await directory.getFileHandle(safeName(event.outputId)+'.part',{create:true});
-          outputs.set(event.outputId,{handle,writer:await handle.createWritable(),bytes:0n});
+          const writer=await openFileWriter(handle,ioMode);metrics[writer.kind==='opfs-sync'?'syncFiles':'asyncFiles']++;
+          outputs.set(event.outputId,{handle,writer,bytes:0n});
         } else if(event.type==='write-chunk'||event.type==='write-at') {
           const out=outputs.get(event.outputId),offset=BigInt(event.offset),chunk=event.chunk;
           if(!out?.writer||!chunk||chunk.byteLength>Number(MAX_CHUNK_BYTES)||offset<0n||offset>BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid output write');
           if(event.type==='write-chunk') {
             if(offset!==out.bytes) throw new Error('Output append offset mismatch');
-            await out.writer.write(chunk);out.bytes+=BigInt(chunk.byteLength);
+            const mark=performance.now();await out.writer.write(chunk);metrics.writeMs+=performance.now()-mark;metrics.writeChunks++;out.bytes+=BigInt(chunk.byteLength);
           } else {
             if(offset+BigInt(chunk.byteLength)>out.bytes) throw new Error('Output patch outside reserved range');
             await out.writer.seek(Number(offset));await out.writer.write(chunk);await out.writer.seek(Number(out.bytes));
@@ -74,9 +77,9 @@ export async function pump(core,operation,args,directory,sources,check,progress,
           if(!out?.writer||BigInt(event.bytes)!==out.bytes) throw new Error('Final output length mismatch');
           if(requireSHA256&&!/^[a-f0-9]{64}$/.test(event.sha256||''))throw new Error('Missing streaming output SHA-256');
           out.sha256=event.sha256||undefined;
-          await out.writer.close();out.writer=null;
+          const mark=performance.now();await out.writer.close();metrics.closeMs+=performance.now()-mark;out.writer=null;
           if(BigInt((await out.handle.getFile()).size)!==out.bytes) throw new Error('Closed output length mismatch');
-        } else throw new Error('Unknown streaming event');
+        } else if(onEvent&&await onEvent(event)) {} else throw new Error('Unknown streaming event');
       } catch(error) {
         // Deliver the I/O error before cancellation so the producer cannot
         // continue generating a subsequent key/ciphertext.
@@ -87,7 +90,7 @@ export async function pump(core,operation,args,directory,sources,check,progress,
     }
   } finally {
     if(active) {try {core('cancel',operationId);} catch {}}
-    for(const out of outputs.values()) if(out.writer) await out.writer.abort().catch(()=>{});
+    for(const out of outputs.values()) if(out.writer) await Promise.resolve().then(()=>out.writer.abort()).catch(()=>{});
   }
 }
 

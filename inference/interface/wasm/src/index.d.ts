@@ -74,8 +74,62 @@ export interface DecryptOptions {
   ciphertextFile: FileSource;
   outputDirectory?: FileSystemDirectoryHandle;
 }
+export interface StreamingOptions {
+  /** Default 1 MiB; 64 KiB is retained for performance comparisons. */
+  chunkBytes?: 65536 | 1048576;
+  /** Use OPFS sync handles where available, with an async fallback for selected directories. */
+  ioMode?: 'auto' | 'async';
+}
+export interface StreamTimings {
+  hashMs?: number;
+  inputWaitMs?: number;
+  outputWaitMs?: number;
+  vectorDecodeMs?: number;
+  encodeMs?: number;
+  encryptMs?: number;
+  ciphertextSerializationMs?: number;
+  containerSerializationMs?: number;
+  keyPairMs?: number;
+  evaluationGenerationSerializationMs?: number;
+  fullSerializationMs?: number;
+  io: {inputReadMs: number; writeMs: number; closeMs: number; writeChunks: number; syncFiles: number; asyncFiles: number};
+}
+export interface SetupPhaseTimings {
+  initializationMs: number;
+  completed: number[];
+  crypto: Record<string, number>;
+}
+export interface SetupStreamTimings extends StreamTimings {
+  /** Hash/input wait/output wait/active partition the corresponding phase wall time. */
+  evaluationWallMs: number;
+  evaluationHashMs: number;
+  evaluationInputWaitMs: number;
+  evaluationOutputWaitMs: number;
+  evaluationActiveMs: number;
+  fullWallMs: number;
+  fullHashMs: number;
+  fullInputWaitMs: number;
+  fullOutputWaitMs: number;
+  fullActiveMs: number;
+  residualPoolInitializationMs?: number;
+  residualParallelCopyHashMs?: number;
+  bootstrapPoolInitializationMs?: number;
+  bootstrapParallelCopyHashMs?: number;
+  residualRelinearizationGenerationMs?: number;
+  residualGaloisGenerationMs?: number;
+  bootstrapSecretPreparationMs?: number;
+  bootstrapRingSwitch0GenerationMs?: number;
+  bootstrapRingSwitch1GenerationMs?: number;
+  bootstrapRingSwapGenerationMs?: number;
+  bootstrapSparseSecretPreparationMs?: number;
+  bootstrapDenseToSparseGenerationMs?: number;
+  bootstrapSparseToDenseGenerationMs?: number;
+  bootstrapRelinearizationGenerationMs?: number;
+  bootstrapRelinearizationCopyHashMs?: number;
+  pool?: SetupPhaseTimings & {workers: number; peakKeys: number; peakChunkBytes: number; phases: Partial<Record<'residual' | 'bootstrap', SetupPhaseTimings & {wallMs: number; lanes: Record<string, number>[]}>>};
+}
 export interface BrowserClient {
-  setup(): Promise<{evalContext: ArtifactRef; fullContext: ArtifactRef; evaluationContext: ArtifactDirectory; manifest: FileSystemFileHandle; profileId: string; keyIdentity: string; timings: {generationWriteHashMs: number; totalMs: number}}>;
+  setup(options?: StreamingOptions & {/** Residual/bootstrap evaluation-key generators; default 4. */ setupWorkers?: 1 | 2 | 4}): Promise<{evalContext: ArtifactRef; fullContext: ArtifactRef; evaluationContext: ArtifactDirectory; manifest: FileSystemFileHandle; profileId: string; keyIdentity: string; timings: {preparationMs: number; generationWriteHashMs: number; finalizationMs: number; totalMs: number; setupWorkers: number; chunkBytes: number; ioMode: string; detail: SetupStreamTimings}}>;
   /** Restore SK/PK only by default; verify evaluation material on explicit request; native Runner verifies its deployed context at load. */
   restore(options?: {evaluationContext?: 'defer' | 'verify'}): Promise<{
     profileId: string; keyIdentity: string; evaluationContextValidation: 'deferred' | 'verified';
@@ -88,9 +142,11 @@ export interface BrowserClient {
   encrypt(options: EncryptOptions): Promise<ArtifactRef>;
   decrypt(options: DecryptOptions): Promise<ArtifactRef>;
   decryptOutputs(options: {task: ArtifactDirectory; outputFile: FileSource; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
-  provisionRunner(options: {task: ArtifactDirectory; parameterDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory & {
+  provisionRunner(options: StreamingOptions & {task: ArtifactDirectory; parameterDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle; /** Defaults to 4. */ parameterWorkers?: 1 | 2 | 4 | 8}): Promise<ArtifactDirectory & {
     evaluationContext: {schema: 'latti-ai.evaluation-context.v1'; state: 'committed'; profileId: string; keyIdentity: string; file: 'eval_context.bin'; bytes: string; sha256: string};
-    timings: {evaluationContextReferenceMs: number; evaluationContextCopyValidationMs: number; parameterEncryptionWriteHashMs: number; totalMs: number};
+    timings: {evaluationContextReferenceMs: number; evaluationContextCopyValidationMs: number; parameterEncryptionWriteHashMs: number; modelPreparationMs: number; totalMs: number;
+      detail: StreamTimings & {materializationMs: number; parameterWorkers: number; chunkBytes: number; ioMode: string;
+        pool?: {workers: number; initializationMs: number; materializationMs: number; workerBusyMs: number[]; completed: number[]; crypto: Record<string, number>; peakOutstanding: number}}};
   }>;
   encryptBatch(options: {inputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;
   encryptBatch(options: {mode: 'server'; inputDirectories: Record<string, FileSystemDirectoryHandle>; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle; forceZip64?: boolean}): Promise<BatchResult>;

@@ -66,3 +66,12 @@ test('streaming pump rejects a missing final digest before publishing output',as
   await assert.rejects(pump(core,'setup',[],{}, {},()=>{},()=>{},{target:async()=>handle,requireSHA256:true}),/Missing streaming output/);
   assert.equal(aborted,true);
 });
+
+test('sync abort returning void preserves the original write failure',async()=>{
+  const {pump}=await import('../src/io.js');let closed=false;
+  const handle={async createSyncAccessHandle(){return {truncate(){},write(){throw new Error('injected sync write');},close(){closed=true;}};}};
+  const events=[{type:'begin-output',outputId:'eval'},{type:'write-chunk',outputId:'eval',offset:'0',chunk:new Uint8Array([1])},{type:'error'}];
+  const core=operation=>({data:operation==='start'?'id':events.shift()});
+  await assert.rejects(pump(core,'setup',[],{}, {},()=>{},()=>{},{target:async()=>handle,ioMode:'auto'}),/injected sync write/);
+  assert.equal(closed,true);
+});

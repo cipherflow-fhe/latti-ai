@@ -1,4 +1,6 @@
 import './wasm_exec.js';
+import {openParameterPool} from './parameter-pool.js';
+import {openSetupKeyPool} from './setup-key-pool.js';
 import {BUILD_INFO} from './build-info.js';
 import {runnerOutputs} from './runner-output.js';
 import {csvChunks} from './csv.js';
@@ -196,25 +198,47 @@ async function copyHashed(source,target,directory,expected) {
   return {bytes:String(result.bytes),sha256:result.sha256};
 }
 
-async function setup() {
-  const start=performance.now();
+function performanceOptions(options) {
+ const chunkBytes=options.chunkBytes??1024*1024,ioMode=options.ioMode??'auto';
+ if(![65536,1048576].includes(chunkBytes)||!['auto','async'].includes(ioMode))throw new Error('Invalid streaming performance options');
+ return {chunkBytes,ioMode};
+}
+async function setup(options={}) {
+  const streaming=performanceOptions(options),start=performance.now(),setupWorkers=options.setupWorkers??4;
+  if(![1,2,4].includes(setupWorkers))throw new Error('setupWorkers must be 1, 2 or 4');
   const publicDir=await keyDirectory.getDirectoryHandle('public',{create:true});
   const privateDir=await keyDirectory.getDirectoryHandle('secret',{create:true});
   await assertAbsent(keyDirectory,'manifest.json');
   await assertAbsent(publicDir,'manifest.json');
   for(const [dir,name] of [[publicDir,'eval_context.bin'],[privateDir,'full_context.bin']])await assertAbsent(dir,name);
-  const job=await jobDirectory(active.jobId),created=[];let failure,committed=false;
+  const job=await jobDirectory(active.jobId),created=[];let failure,pool,committed=false;
   keyReady=false;
   try {
     const pending=await keyDirectory.getFileHandle('pending.json',{create:true});created.push([keyDirectory,'pending.json']);
     await writeFile(pending,JSON.stringify({profileId:profile.profileId,jobId:active.jobId}));
     const destinations={eval:[publicDir,'eval_context.bin','public-eval'],full:[privateDir,'full_context.bin','private-full']};
     const generationStart=performance.now();
-    const outputs=await pump(core,'setup',[],job.directory,{},check,progress,{requireSHA256:true,target:async id=>{
+    const preparationMs=generationStart-start;
+    const sources=new Proxy({}, {get(_,id){
+      const match=typeof id==='string'&&/^(?:bootstrap|residual)-key:(\d+)$/.exec(id);if(!match||!pool)return undefined;
+      return {size:BigInt(pool.keySize(Number(match[1]))),readAt:(offset,length)=>pool.read(Number(match[1]),offset,length)};
+    }});
+    const outputs=await pump(core,setupWorkers>1?'setup-parallel':'setup',[],job.directory,sources,check,progress,{...streaming,requireSHA256:true,
+    onEvent:async event=>{
+      if(!['bootstrap-init','residual-init'].includes(event.type))return false;
+      if(setupWorkers===1)throw new Error('Unexpected setup pool initialization');
+      const plan={role:event.type.split('-')[0],secret:event.chunk,elements:event.elements,keyBytes:event.keyBytes};
+      try{
+       if(pool)await pool.initialize(plan);
+       else pool=await openSetupKeyPool({workers:setupWorkers,parameters:initialParameters,profileId:profile.profileId,bootstrap:profile.keyPlan.bootstrapping,signal:active.controller.signal,...plan});
+      }finally{event.chunk.fill(0);}return true;
+    },target:async id=>{
       const destination=destinations[id];if(!destination)throw new Error('Unexpected setup output');
       const [dir,name]=destination;const file=await dir.getFileHandle(name,{create:true});created.push([dir,name]);return file;
     }});
     const generationWriteHashMs=performance.now()-generationStart,refs=[];
+    const finalizationStart=performance.now();
+    const poolMetrics=pool?.metrics;if(pool){pool.close();pool=undefined;}
     for(const [id,[dir,name,role]]of Object.entries(destinations)) {
       const output=outputs.get(id),ref=await artifact(dir,name,role,output.handle,profile.profileId);
       if(ref.bytes!==String(output.bytes))throw new Error('Export size mismatch');
@@ -230,7 +254,7 @@ async function setup() {
     committed=true;
     await keyDirectory.removeEntry('pending.json');keyReady=true;
     return {evalContext:refs[0],fullContext:refs[1],evaluationContext:{directory:publicDir,manifest:publicManifest},manifest,profileId:profile.profileId,keyIdentity,
-      timings:{generationWriteHashMs,totalMs:performance.now()-start}};
+      timings:{preparationMs,generationWriteHashMs,finalizationMs:performance.now()-finalizationStart,detail:{...outputs.timings,...(poolMetrics?{pool:poolMetrics}:{})},setupWorkers,chunkBytes:streaming.chunkBytes,ioMode:streaming.ioMode,totalMs:performance.now()-start}};
   }catch(error){
     failure=error;
     await cleanupAfter(error,(committed?[]:[...created].reverse()).map(([dir,name])=>async()=>{
@@ -241,7 +265,7 @@ async function setup() {
     try{core('close');core('init-keys',initialParameters,profile.keyPlan.bootstrapping);}
     catch(resetError){setErrorMessage(error,error.message+'; client reset: '+resetError.message);runtimeFailure=resetError;}
     task=undefined;throw error;
-  }finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
+  }finally{await cleanupAfter(failure,[...pool?[()=>pool.close()]:[],()=>job.cleanup()]);}
 }
 
 async function openRun(run,contract,caseId) {
@@ -381,25 +405,40 @@ async function decryptOutputs(options) {
 }
 
 async function provisionRunner(options) {
-  const start=performance.now(),timings={};
-  const job=await jobDirectory(active.jobId);let producer,destination,retained=false,failure;
+  const start=performance.now(),timings={},streaming=performanceOptions(options),parameterWorkers=options.parameterWorkers??4;
+  if(![1,2,4,8].includes(parameterWorkers))throw new Error('parameterWorkers must be 1, 2, 4 or 8');
+  const job=await jobDirectory(active.jobId);let producer,pool,destination,retained=false,failure;
   try {
     producer=await openParameterModel(options.task,options.parameterDirectory,active.controller.signal,
       event=>progress('parameters-'+event.phase,0));
-    check();
+    timings.modelPreparationMs=performance.now()-start;check();
     const {metadata}=producer,plan=JSON.parse(metadata.plan);
     core('bind-task',metadata.config,metadata.parameters);task=JSON.parse(metadata.config);
     destination=options.outputDirectory?await options.outputDirectory.getDirectoryHandle(active.jobId,{create:true}):await job.directory.getDirectoryHandle('output',{create:true});
     const work=await job.directory.getDirectoryHandle('work',{create:true});
+    let materializationMs=0;
+    if(parameterWorkers>1){
+      const exported=await pump(core,'export-public',[],work,{},check,progress,{...streaming,requireSHA256:true});
+      const output=exported.get('public'),file=await output.handle.getFile();
+      const reference={bytes:String(output.bytes),sha256:output.sha256};
+      pool=await openParameterPool({plan,producer,workers:parameterWorkers,signal:active.controller.signal,key:{file,reference,parameters:initialParameters,bootstrap:profile.keyPlan.bootstrapping,profileId:profile.profileId,keyIdentity}});
+    }
+    const sourceCache=new Map();
     const sources=new Proxy({}, {get(_,id) {
-      const match=typeof id==='string'&&/^parameter:(\d+):(\d+)$/.exec(id);
+      if(sourceCache.has(id))return sourceCache.get(id);
+      const match=typeof id==='string'&&/^(?:parameter|ciphertext):(\d+):(\d+)$/.exec(id);
       if(!match)return undefined;
       const item=plan[Number(match[1])],index=Number(match[2]);
       if(!item||!Number.isSafeInteger(index)||index<0||index>=item.count)throw new Error('Invalid parameter request');
+      if(pool){let result;const source={get size(){return Promise.resolve(result).then(bytes=>BigInt(bytes.byteLength));},async readAt(offset,length){
+        check();if(!result){if(offset!==0n)throw new Error('Invalid ciphertext offset');result=await pool.value(Number(match[1]),index);}check();
+        const at=Number(offset),n=Number(length);if(at+n>result.byteLength)throw new Error('Parallel ciphertext length differs');
+        if(at+n===result.byteLength)sourceCache.delete(id);return result.subarray(at,at+n);
+      }};sourceCache.set(id,source);return source;}
       return {size:BigInt(item.slots*8),async readAt(offset,length) {
         check();
         if(offset!==0n||length!==BigInt(item.slots*8))throw new Error('Parameter source must request one full slot vector');
-        const bytes=await producer.value(item.id,index);check();
+        const mark=performance.now();const bytes=await producer.value(item.id,index);materializationMs+=performance.now()-mark;check();
         if(!(bytes instanceof Uint8Array)||bytes.byteLength!==item.slots*8)throw new Error('Invalid parameter materialization length');
         return bytes;
       }};
@@ -411,13 +450,15 @@ async function provisionRunner(options) {
     const referenceHash=await copyHashed(new File([JSON.stringify(evaluation)+'\n'],'evaluation_context.json'),reference,work);
     timings.evaluationContextReferenceMs=performance.now()-mark;
     timings.evaluationContextCopyValidationMs=0;mark=performance.now();
-    const outputs=await pump(core,'provision',[metadata.plan],work,sources,check,progress,{requireSHA256:true,target:async id=>{
+    const outputs=await pump(core,pool?'provision-parallel':'provision',[metadata.plan],work,sources,check,progress,{...streaming,requireSHA256:true,target:async id=>{
       if(id==='parameter-manifest')return encrypted.getFileHandle('manifest.json',{create:true});
       const match=/^parameter-(\d+)$/.exec(id);
       if(!match||Number(match[1])>=plan.length)throw new Error('Unexpected parameter output');
       return encrypted.getFileHandle(id+'.bin',{create:true});
     }});
     timings.parameterEncryptionWriteHashMs=performance.now()-mark;
+    timings.detail={...outputs.timings,materializationMs:pool?pool.metrics.materializationMs:materializationMs,parameterWorkers,chunkBytes:streaming.chunkBytes,ioMode:streaming.ioMode,...(pool?{pool:pool.metrics}:{})};
+    if(pool){pool.close();pool=undefined;}
     await producer.close();producer=undefined;
     const publicFiles=[['evaluation_context.json',reference]],streamHashes=new Map([['evaluation_context.json',referenceHash.sha256]]);
     for(const [name,bytes]of Object.entries(metadata.files)) {
@@ -454,6 +495,7 @@ async function provisionRunner(options) {
     retained=true;timings.totalMs=performance.now()-start;return {directory:destination,manifest,evaluationContext:evaluation,timings};
   }catch(error){failure=error;throw error;}finally {
     const actions=[];
+    if(pool)actions.push(()=>pool.close());
     if(producer)actions.push(()=>producer.close());
     if(!retained&&destination&&options.outputDirectory)actions.push(()=>options.outputDirectory.removeEntry(active.jobId,{recursive:true}));
     if(!retained||options.outputDirectory)actions.push(()=>job.cleanup());
@@ -627,7 +669,7 @@ async function operate(type,options) {
     return {profileId:profile.profileId};
   }
   if(type==='bindTask') return bindTask(options.clientDirectory);
-  if(type==='setup') return setup();
+  if(type==='setup') return setup(options);
   if(type==='restore') {
     if(options.evaluationContext!==undefined&&!['defer','verify'].includes(options.evaluationContext))throw new Error('Unknown evaluation context validation mode');
     keyReady=false;keyIdentity=undefined;
