@@ -49,10 +49,10 @@ try {
     if(Object.keys(runMetadata.files).some(name=>!name.startsWith('run/')))throw new Error('Prefix results include private inputs/models');
     const parameters=JSON.parse(await(await(await(await bundle.directory.getDirectoryHandle('encrypted_model_parameters')).getFileHandle('manifest.json')).getFile()).text());
     const argumentsList=Object.values(parameters.arguments),ciphertexts=argumentsList.reduce((sum,arg)=>sum+arg.count,0);
-    if(!ciphertexts||argumentsList.some(arg=>arg.verified_count!==arg.count||!(arg.encoding_max_abs_error<1e-5)))throw new Error('Encrypted parameter slot verification failed');
+    if(!ciphertexts||argumentsList.some(arg=>arg.elements.length!==arg.count))throw new Error('Encrypted parameter count differs');
     const batch=JSON.parse(await(await inputBatch.manifest.getFile()).text());
     if(batch.keyIdentity!==report.keyIdentity||report.count!==10||report.samples.length!==10)throw new Error('Batch identity/coverage differs');
-    return {...report,ciphertexts,allParameterSlotsVerified:true,dataProviderPrefix:{files,weightReads:binding.weightReads,batchCount:binding.count}};
+    return {...report,ciphertexts,dataProviderPrefix:{files,weightReads:binding.weightReads,batchCount:binding.count}};
   });
   const expected=JSON.parse(await readFile(path.join(delivery,'delivery-manifest.json'),'utf8'));
   if(result.status!=='passed'||result.keyIdentity!==expected.keyIdentity||result.maxAbsError>=0.1)throw new Error('Replay report rejected');

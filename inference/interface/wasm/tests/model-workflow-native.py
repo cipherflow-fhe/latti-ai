@@ -435,8 +435,6 @@ def verify_bundle(args):
                 maximum = max(maximum, length)
             if file.tell() != file.seek(0, 2):
                 raise ValueError('Parameter container has trailing data')
-        if entry.get('verified_count') != count or not entry.get('encoding_max_abs_error', math.inf) < 1e-5:
-            raise ValueError('Missing browser parameter decryption verification')
         total += count
         checked[name] = {
             key: entry.get(key)
@@ -451,8 +449,6 @@ def verify_bundle(args):
                 'count',
                 'slots',
                 'use_site_level',
-                'encoding_max_abs_error',
-                'verified_count',
             )
         }
     args.output.write_text(

@@ -10,6 +10,7 @@ const raw=process.env.LATTI_BATCH_RAW||'/LattiAI-Task-Resources/retina_degree8_0
 const model=path.join(repo,'runs/retina/model/epoch041.onnx');
 const python=process.env.PYTHON||'python3';
 await mkdir(root,{recursive:true});
+const benchmark=process.env.LATTI_PARAMETER_BENCHMARK==='1';
 const summary={status:'running',ratio:'0.9',inputMode:'client_ciphertext',parameterMode:'encrypted_offline',backend:'native GPU',loadingMode:'runtime_lazy',raw,model,stages:[],startedAt:new Date().toISOString()};
 const save=async(name,value)=>writeFile(path.join(root,name),JSON.stringify(value,null,2)+'\n');
 const run=async(command,args,log)=>{
@@ -59,7 +60,8 @@ try {
     await save('native-gpu.json',{peakMiB:gpuPeak,samplingIntervalMs:250});
     await native('zip-results');return 'output.zip';
   });
-  const report=await harness.page.evaluate(async({files})=>{
+  const report=await harness.page.evaluate(async({files,benchmark})=>{
+    let benchmarkTask;
     const api=await import('/dist/index.js');
     const {runParameterBatchWorkflow,fileAt,readJSON}=await import('/workflow/batch-workflow.mjs');
     const opfs=await navigator.storage.getDirectory();
@@ -90,6 +92,7 @@ try {
       runtimeURL:new URL('/dist/index.js',location.href).href,compileConfig:config,keyDirectory,generateKeys:true,
       onStage:batchStage,onProgress:()=>{},
       onArtifact:async(name,artifact)=>{
+        if(name==='task')benchmarkTask=artifact;
         if(name==='keys'){
           await batchMetric('setup-timings',artifact.keys.timings);
           const probe=await api.openBrowserClient({keyDirectory});
@@ -100,6 +103,20 @@ try {
             const verified=await probe.restore({evaluationContext:'verify'});
             if(deferred.keyIdentity!==artifact.keys.keyIdentity||verified.keyIdentity!==deferred.keyIdentity)throw new Error('Restore changed key identity');
             await batchMetric('restore-timings',{deferred,verified});
+            if(benchmark){
+              const taskMeta=await readJSON(benchmarkTask.manifest);
+              const {directoryAt}=await import('/workflow/batch-workflow.mjs');
+              const parameterDirectory=await directoryAt(benchmarkTask.directory,taskMeta.entry+'/provisioner');
+              const variants=[['baseline',{chunkBytes:65536,ioMode:'async',parameterWorkers:1}],['opfs-1m',{chunkBytes:1048576,ioMode:'auto',parameterWorkers:1}]];
+              for(const [name,options]of variants){
+                await batchStage('parameter-benchmark-'+name);
+                const result=await probe.provisionRunner({task:benchmarkTask,parameterDirectory,...options});
+                const manifest=await readJSON(result.manifest),parameterManifest=await readJSON(await result.directory.getDirectoryHandle('encrypted_model_parameters').then(dir=>dir.getFileHandle('manifest.json')));
+                await batchMetric('parameter-benchmark-'+name,{timings:result.timings,files:manifest.files,parameters:parameterManifest});
+                for await(const entry of result.directory.values())await result.directory.removeEntry(entry.name,{recursive:entry.kind==='directory'});
+              }
+            }
+
           }finally{await probe.close();}
           const profile=await keyDirectory.getDirectoryHandle(artifact.keys.profileId);
           await batchArtifact(name,{transfers:(await exportTree(profile)).transfers.map(([n,t])=>[artifact.keys.profileId+'/'+n,t])
@@ -122,7 +139,7 @@ try {
     await fetch('/artifact/predictions.csv',{method:'POST',body:await predictionsFile.getFile()});
     return {count:result.count,stages:result.stages,statistics,keys:{profileId:result.keys.profileId,keyIdentity:result.keys.keyIdentity},crossings:result.crossings,
       processing:await readJSON(upload.manifest)};
-  },{files:dataFiles});
+  },{files:dataFiles,benchmark});
   await save('workflow.json',report);
   await native('compare',['--model',model,'--raw',raw,'--workflow',path.join(root,'workflow.json')]);
   summary.status='passed';summary.workflow=report;summary.comparison=JSON.parse(await readFile(path.join(root,'comparison.json'),'utf8'));

@@ -94,6 +94,8 @@ try {
     let removed=false;try{await jobs.getDirectoryHandle('orphan');}catch(error){removed=error.name==='NotFoundError';}
     if(!removed)throw new Error('Startup retained an abandoned job');await jobs.getDirectoryHandle('committed-keep');
     const result=await client.setup();
+    if(result.timings.setupWorkers!==4||result.timings.detail.pool?.workers!==4)throw new Error('setup() must default to four Workers');
+    if(!result.timings.detail.pool?.phases.residual||result.timings.detail.pool.phases.bootstrap)throw new Error('Non-bootstrap setup must parallelize only residual keys');
     if(!result.fullContext.bytes||result.fullContext.role!=='private-full'||result.evalContext.role!=='public-eval') throw new Error('Invalid committed key artifacts');
     const deployment=JSON.parse(await(await result.evaluationContext.manifest.getFile()).text());
     if(deployment.profileId!==result.profileId||deployment.keyIdentity!==result.keyIdentity||deployment.sha256!==result.evalContext.sha256||deployment.bytes!==result.evalContext.bytes)throw new Error('Evaluation deployment binding differs');
@@ -247,7 +249,7 @@ try {
   });assert(startupFailure);await page.unroute('**/latti_client.wasm');
   const workerSource=await readFile(path.join(runtime,'worker.js'),'utf8');
   await page.route('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:workerSource.replace("  const now=performance.now();if(!final&&now-lastProgress<100) return;",`
-  if(phase==='setup'&&BigInt(bytes)>1000n)runtimeFailed(new Error('injected WASM runtime exit'));
+  if(phase.startsWith('setup')&&BigInt(bytes)>1000n)runtimeFailed(new Error('injected WASM runtime exit'));
   const now=performance.now();if(!final&&now-lastProgress<100) return;`)}));
   await page.evaluate(async parameters=>{
     const {openBrowserClient}=await import('/dist/index.js');
@@ -313,7 +315,7 @@ FileSystemDirectoryHandle.prototype.removeEntry=function(name,...args){
       const keyDirectory=await(await navigator.storage.getDirectory()).getDirectoryHandle('fault-'+fault,{create:true});
       const client=await openBrowserClient({keyDirectory,profile:{parameters,bootstrap:false}});
       let failed=false;
-      try{await client.setup();}catch(error){failed=error.message.includes('injected '+fault+' failure')&&(fault!=='cleanup'||error.message.includes('injected removal failure'));}
+      try{await client.setup({ioMode:"async"});}catch(error){failed=error.message.includes('injected '+fault+' failure')&&(fault!=='cleanup'||error.message.includes('injected removal failure'));}
       if(!failed)throw new Error('OPFS '+fault+' failure was not reported');
       for await(const directory of keyDirectory.values()) if(directory.kind==='directory') {
         for(const name of ['manifest.json','public/manifest.json','public/eval_context.bin','secret/full_context.bin']) {
@@ -329,6 +331,36 @@ FileSystemDirectoryHandle.prototype.removeEntry=function(name,...args){
       await client.close();
     },{parameters,fault});
     await page.unroute('**/io.js');
+  }
+  for(const fault of ['write','flush']) {
+    const original=await readFile(path.join(runtime,'file-writer.js'),'utf8');
+    const hook=`
+const originalAccess=FileSystemFileHandle.prototype.createSyncAccessHandle;
+FileSystemFileHandle.prototype.createSyncAccessHandle=async function(...args){
+ const access=await originalAccess.apply(this,args);
+ if(this.name!=='eval_context.bin')return access;
+ return new Proxy(access,{get(target,key){
+  if(key===${JSON.stringify(fault)})return ()=>{throw new DOMException('injected sync ${fault}','QuotaExceededError');};
+  const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
+ }});
+};`;
+    await page.route('**/file-writer.js',route=>route.fulfill({contentType:'text/javascript',body:original+hook}));
+    await page.evaluate(async({parameters,fault})=>{
+      const {openBrowserClient}=await import('/dist/index.js');
+      const root=await navigator.storage.getDirectory(),keys=await root.getDirectoryHandle('sync-fault-'+fault,{create:true});
+      const client=await openBrowserClient({keyDirectory:keys,profile:{parameters,bootstrap:false}});
+      let failure;try{await client.setup();}catch(error){failure=error;}
+      if(!failure?.message.includes('injected sync '+fault))throw new Error('Sync '+fault+' failure was not reported: '+(failure?.message||'setup succeeded'));
+      for await(const profile of keys.values())if(profile.kind==='directory'){
+        for(const name of ['manifest.json','public/manifest.json','public/eval_context.bin','secret/full_context.bin']){
+          let dir=profile,found=false;const parts=name.split('/');
+          try{for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part);await dir.getFileHandle(parts.at(-1));found=true;}catch(error){if(error.name!=='NotFoundError')throw error;}
+          if(found)throw new Error('Failed sync setup retained '+name);
+        }
+      }
+      await client.close();
+    },{parameters,fault});
+    await page.unroute('**/file-writer.js');
   }
   console.log(JSON.stringify({artifacts,taskChecks,keyRecovery,result},null,2));
 } finally {await browser.close();await new Promise(resolve=>server.close(resolve));}

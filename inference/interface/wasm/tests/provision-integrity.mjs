@@ -40,11 +40,14 @@ try {
    rejected.push('corrupt evaluation deferred to native load');
    await patch(before);
    const valid=await client.provisionRunner({task,parameterDirectory,outputDirectory});
+   if(valid.timings.detail.parameterWorkers!==4||valid.timings.detail.pool.workers!==4)throw new Error('Default provision must use four parameter Workers');
    const bundle=JSON.parse(await(await valid.manifest.getFile()).text());
    for(const [name,entry]of Object.entries(bundle.files))if(await sha(await get(valid.directory,name))!==entry.sha256)throw new Error('Direct Runner hash mismatch: '+name);
    const reference=JSON.parse(await(await(await get(valid.directory,'evaluation_context.json')).getFile()).text());
    const deployment=JSON.parse(await(await setup.evaluationContext.manifest.getFile()).text());
    if(JSON.stringify(reference)!==JSON.stringify(deployment)||JSON.stringify(reference)!==JSON.stringify(corrupt.evaluationContext))throw new Error('Tasks did not reuse the same evaluation deployment binding');
+   const parameters=JSON.parse(await(await(await get(valid.directory,'encrypted_model_parameters/manifest.json')).getFile()).text());
+   if(Object.values(parameters.arguments).some(arg=>'verified_count' in arg||'encoding_max_abs_error' in arg)||'verifyMs' in valid.timings.detail.pool.crypto)throw new Error('Removed slot verification metadata is still emitted');
    const published=await(await valid.manifest.getFile()).text();
    await(await(await keyDirectory.getDirectoryHandle(setup.profileId)).getDirectoryHandle('public')).removeEntry('eval_context.bin');
    await client.restore();
@@ -53,7 +56,7 @@ try {
    if(missing.timings.evaluationContextCopyValidationMs!==0)throw new Error('Provision accessed missing evaluation');
    rejected.push('missing evaluation deferred to native load');
    if(await(await valid.manifest.getFile()).text()!==published)throw new Error('Failed operation changed committed Runner');
-   return {status:'passed',rejected,generatedHashesMatchFiles:true,committedRunnerProtected:true,keyOnlyRestoreAllowsMissingEvaluation:true,provisionReferencesWithoutEvaluationIO:true,multipleTasksShareEvaluationBinding:true,timings:valid.timings};
+   return {status:'passed',rejected,generatedHashesMatchFiles:true,committedRunnerProtected:true,keyOnlyRestoreAllowsMissingEvaluation:true,provisionReferencesWithoutEvaluationIO:true,multipleTasksShareEvaluationBinding:true,parameterSelfVerificationRemoved:true,timings:valid.timings};
   }finally{await client.close();}
  });
  assert.equal(result.status,'passed');await writeFile(path.join(root,'report.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
