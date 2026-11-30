@@ -16,6 +16,7 @@ type inputSource struct {
 	size, position uint64
 	cache          []byte
 	cacheAt        uint64
+	chunkBytes     int
 }
 
 func (r *inputSource) readAt(offset uint64, n int) ([]byte, error) {
@@ -29,7 +30,11 @@ func (r *inputSource) readAt(offset uint64, n int) ([]byte, error) {
 		at := int(offset - r.cacheAt)
 		return r.cache[at : at+n], nil
 	}
-	want := min(uint64(clientcontext.MaxChunkBytes), r.size-offset)
+	limit := clientcontext.MaxChunkBytes
+	if r.chunkBytes > 0 {
+		limit = r.chunkBytes
+	}
+	want := min(uint64(limit), r.size-offset)
 	reply, err := r.stream.exchange(OutputEvent{Type: "need-input", SourceID: r.id, Offset: strconv.FormatUint(offset, 10), MaxBytes: int(want)})
 	if err != nil {
 		return nil, err
@@ -48,6 +53,11 @@ func (r *inputSource) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n := min(len(p), clientcontext.MaxChunkBytes, int(min(r.size-r.position, uint64(clientcontext.MaxChunkBytes))))
+	// Sequential streams must drain a cached input chunk before requesting the
+	// next. Writer.ReadFrom may use a smaller buffer than the source chunk.
+	if len(r.cache) > 0 && r.position >= r.cacheAt && r.position-r.cacheAt < uint64(len(r.cache)) {
+		n = min(n, len(r.cache)-int(r.position-r.cacheAt))
+	}
 	b, err := r.readAt(r.position, n)
 	if err != nil {
 		return 0, err

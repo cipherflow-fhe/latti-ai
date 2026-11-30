@@ -166,7 +166,7 @@ func (c *Client) StartEncrypt(name string, bytes uint64) (*OutputStream, error) 
 			if err := out.Flush(); err != nil {
 				return 0, err
 			}
-			return sink.(*outputSink).pos, nil
+			return sink.(*outputSink).position(), nil
 		})
 	}), nil
 }

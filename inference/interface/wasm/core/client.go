@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/bits"
 	"sort"
+	"time"
 
 	"github.com/cipherflow-fhe/lattigo/clientcontext"
 	"github.com/cipherflow-fhe/lattigo/core/rlwe"
@@ -48,13 +49,14 @@ type keyState struct {
 	PK     *rlwe.PublicKey
 }
 type Client struct {
-	Task      Task
-	Keys      keyState
-	plan      clientcontext.KeyPlan
-	context   *clientcontext.Context
-	encoder   *ckks.Encoder
-	encryptor *rlwe.Encryptor
-	decryptor *rlwe.Decryptor
+	Task           Task
+	Keys           keyState
+	plan           clientcontext.KeyPlan
+	context        *clientcontext.Context
+	setupGenerator *SetupGenerator
+	encoder        *ckks.Encoder
+	encryptor      *rlwe.Encryptor
+	decryptor      *rlwe.Decryptor
 }
 
 func planFor(b bool) clientcontext.KeyPlan {
@@ -208,18 +210,54 @@ func (c *Client) GenerateKeys() error {
 	return nil
 }
 
-// StartSetup streams both files with disk acknowledgements and length patches.
+// StartSetup streams both files with disk acknowledgements and forward-only lengths.
 func (c *Client) StartSetup() (*OutputStream, error) {
+	return c.startSetup(false)
+}
+func (c *Client) StartSetupParallel() (*OutputStream, error) { return c.startSetup(true) }
+func (c *Client) startSetup(parallel bool) (*OutputStream, error) {
+	start := time.Now()
 	if err := c.GenerateKeys(); err != nil {
 		return nil, err
 	}
+	keyPairMs := elapsedMs(start)
 	ctx := c.context
 	return startOutput(func(s *OutputStream) error {
-		if err := s.output("eval", ctx.WriteEval); err != nil {
+		s.timings["keyPairMs"] = keyPairMs
+		writers := clientcontext.EvaluationWriters{Observe: func(name string, d time.Duration) { s.timings[name] += float64(d.Nanoseconds()) / 1e6 }}
+		if parallel {
+			writers.ResidualGalois = s.residualGalois
+			writers.BootstrapGalois = s.bootstrapGalois
+			writers.BootstrapPrepare = s.prepareBootstrap
+			writers.BootstrapRelinearization = s.bootstrapRelinearization
+		}
+		writeEval := func(dst clientcontext.Sink) (uint64, error) { return ctx.WriteEvalWithWriters(dst, writers) }
+		if err := s.measureSetupPhase("evaluation", func() error { return s.output("eval", writeEval) }); err != nil {
 			return err
 		}
-		return s.output("full", ctx.WriteFull)
+		s.timings["evaluationGenerationSerializationMs"] = s.timings["evaluationActiveMs"] + s.timings["evaluationInputWaitMs"]
+		err := s.measureSetupPhase("full", func() error { return s.output("full", ctx.WriteFull) })
+		s.timings["fullSerializationMs"] = s.timings["fullActiveMs"] + s.timings["fullInputWaitMs"]
+		return err
 	}), nil
+}
+
+// These coordinator categories partition one phase's wall time. Worker
+// generation/packing runs concurrently and must not be added to this partition.
+func (s *OutputStream) measureSetupPhase(name string, run func() error) error {
+	mark := time.Now()
+	hash, input, output := s.timings["hashMs"], s.timings["inputWaitMs"], s.timings["outputWaitMs"]
+	err := run()
+	wall := elapsedMs(mark)
+	hash = s.timings["hashMs"] - hash
+	input = s.timings["inputWaitMs"] - input
+	output = s.timings["outputWaitMs"] - output
+	s.timings[name+"WallMs"] = wall
+	s.timings[name+"HashMs"] = hash
+	s.timings[name+"InputWaitMs"] = input
+	s.timings[name+"OutputWaitMs"] = output
+	s.timings[name+"ActiveMs"] = wall - hash - input - output
+	return err
 }
 
 func (c *Client) WriteFull(sink clientcontext.Sink) (uint64, error) {

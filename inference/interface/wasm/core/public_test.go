@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/binary"
 	"encoding/json"
+	"github.com/cipherflow-fhe/lattigo/schemes/ckks"
 	"math"
 	"testing"
 )
@@ -58,8 +59,31 @@ func TestPublicImportRevokesSecretCapabilitiesAndEncryptsParameterModeInput(t *t
 	if _, err = provider.StartDecrypt("output", uint64(len(ciphertext))); err == nil {
 		t.Fatal("public provider decrypted")
 	}
-	if _, err = provider.StartProvision([]byte("[]")); err == nil {
-		t.Fatal("public provider provisioned")
+	// A public-only client can encrypt model parameters; independent tests
+	// decrypt with the model owner's SK, outside the production encryption path.
+	vector := make([]byte, provider.Keys.Params.MaxSlots()*8)
+	for i := 0; i < provider.Keys.Params.MaxSlots(); i++ {
+		binary.LittleEndian.PutUint64(vector[i*8:], math.Float64bits(0.125))
+	}
+	parameter, metrics, failure := provider.EncryptParameter(vector, 1, provider.Keys.Params.DefaultScale().Float64())
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if _, exists := metrics["verifyMs"]; exists {
+		t.Fatal("public parameter encryption verified slots")
+	}
+	decoded := ckks.NewCiphertext(model.Keys.Params, 1, 1)
+	if failure = decoded.UnmarshalBinary(parameter); failure != nil {
+		t.Fatal(failure)
+	}
+	expected := make([]float64, model.Keys.Params.MaxSlots())
+	if failure = model.encoder.Decode(model.decryptor.DecryptNew(decoded), expected); failure != nil {
+		t.Fatal(failure)
+	}
+	for _, v := range expected {
+		if math.Abs(v-0.125) > 1e-5 {
+			t.Fatal("public parameter value differs", v)
+		}
 	}
 	if err = provider.GenerateKeys(); err != nil {
 		t.Fatal(err)

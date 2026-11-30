@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"hash"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/cipherflow-fhe/lattigo/clientcontext"
 )
@@ -27,23 +29,29 @@ type OutputEvent struct {
 	Role     string
 	Format   string
 	SHA256   string
+	Timings  map[string]float64
+	Elements []string
+	KeyBytes string
 }
 
 // OutputStream permits exactly one unacknowledged event. The producer cannot
 // reuse a write buffer or generate the next key until the sink acknowledges it.
 type OutputStream struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	events  chan OutputEvent
-	ack     chan inputAck
-	done    chan struct{}
-	waiting bool
-	ended   bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	events     chan OutputEvent
+	ack        chan inputAck
+	done       chan struct{}
+	waiting    bool
+	ended      bool
+	timings    map[string]float64
+	chunkBytes int
+	skipHash   bool
 }
 
 func startOutput(run func(*OutputStream) error) *OutputStream {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &OutputStream{ctx: ctx, cancel: cancel, events: make(chan OutputEvent), ack: make(chan inputAck), done: make(chan struct{})}
+	s := &OutputStream{ctx: ctx, cancel: cancel, events: make(chan OutputEvent), ack: make(chan inputAck), done: make(chan struct{}), timings: map[string]float64{}, chunkBytes: clientcontext.MaxChunkBytes}
 	go func() {
 		defer close(s.done)
 		err := run(s)
@@ -55,7 +63,7 @@ func startOutput(run func(*OutputStream) error) *OutputStream {
 			typ = "cancelled"
 		}
 		select {
-		case s.events <- OutputEvent{Type: typ, Err: err}:
+		case s.events <- OutputEvent{Type: typ, Err: err, Timings: s.timings}:
 		case <-s.ctx.Done():
 		}
 	}()
@@ -69,6 +77,14 @@ type inputAck struct {
 }
 
 func (s *OutputStream) exchange(event OutputEvent) (inputAck, error) {
+	start := time.Now()
+	defer func() {
+		name := "outputWaitMs"
+		if event.Type == "need-input" {
+			name = "inputWaitMs"
+		}
+		s.timings[name] += float64(time.Since(start).Nanoseconds()) / 1e6
+	}()
 	select {
 	case <-s.ctx.Done():
 		return inputAck{}, s.ctx.Err()
@@ -132,12 +148,26 @@ type outputSink struct {
 	pos     uint64
 	hash    hash.Hash
 	patched bool
+	buffer  *bufio.Writer
 }
 
+type writeFunc func([]byte) (int, error)
+
+func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
 func (w *outputSink) Write(data []byte) (int, error) {
+	if w.buffer != nil {
+		return w.buffer.Write(data)
+	}
+	return w.write(data)
+}
+func (w *outputSink) write(data []byte) (int, error) {
 	total := 0
 	for len(data) != 0 {
-		n := min(len(data), clientcontext.MaxChunkBytes)
+		limit := w.stream.chunkBytes
+		if limit == 0 {
+			limit = clientcontext.MaxChunkBytes
+		}
+		n := min(len(data), limit)
 		if uint64(n) > ^uint64(0)-w.pos {
 			return total, fmt.Errorf("output length overflow")
 		}
@@ -145,7 +175,9 @@ func (w *outputSink) Write(data []byte) (int, error) {
 			return total, err
 		}
 		if w.hash != nil {
+			start := time.Now()
 			w.hash.Write(data[:n])
+			w.stream.timings["hashMs"] += float64(time.Since(start).Nanoseconds()) / 1e6
 		}
 		w.pos += uint64(n)
 		total += n
@@ -155,6 +187,11 @@ func (w *outputSink) Write(data []byte) (int, error) {
 }
 
 func (w *outputSink) Patch(offset uint64, data []byte) error {
+	if w.buffer != nil {
+		if err := w.buffer.Flush(); err != nil {
+			return err
+		}
+	}
 	if offset > w.pos || uint64(len(data)) > w.pos-offset || len(data) > clientcontext.MaxChunkBytes {
 		return fmt.Errorf("patch outside reserved output")
 	}
@@ -177,17 +214,45 @@ func (s *OutputStream) output(id string, write func(clientcontext.Sink) (uint64,
 	if err := s.emit(OutputEvent{Type: "begin-output", OutputID: id, Role: role, Format: format}); err != nil {
 		return err
 	}
-	w := &outputSink{stream: s, id: id, hash: sha256.New()}
+	w := &outputSink{stream: s, id: id}
+	if !s.skipHash {
+		w.hash = sha256.New()
+	}
+	if s.chunkBytes == 1024*1024 {
+		w.buffer = bufio.NewWriterSize(writeFunc(w.write), s.chunkBytes)
+	}
 	n, err := write(w)
 	if err != nil {
 		return err
+	}
+	if w.buffer != nil {
+		if err := w.buffer.Flush(); err != nil {
+			return err
+		}
 	}
 	if n != w.pos {
 		return fmt.Errorf("output length mismatch")
 	}
 	digest := ""
-	if !w.patched {
+	if !w.patched && w.hash != nil {
 		digest = hex.EncodeToString(w.hash.Sum(nil))
 	}
 	return s.emit(OutputEvent{Type: "end-output", OutputID: id, Bytes: strconv.FormatUint(n, 10), SHA256: digest})
+}
+
+// ConfigureChunkBytes bounds all output events, independently of serializer buffers.
+func (s *OutputStream) ConfigureChunkBytes(size int) error {
+	if size != 64*1024 && size != 1024*1024 {
+		return errors.New("chunk bytes must be 65536 or 1048576")
+	}
+	s.chunkBytes = size
+	return nil
+}
+func elapsedMs(start time.Time) float64 { return float64(time.Since(start).Nanoseconds()) / 1e6 }
+
+func (w *outputSink) position() uint64 {
+	if w.buffer != nil {
+		return w.pos + uint64(w.buffer.Buffered())
+	}
+	return w.pos
 }

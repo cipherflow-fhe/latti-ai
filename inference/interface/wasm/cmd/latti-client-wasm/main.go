@@ -48,6 +48,38 @@ func call(_ js.Value, args []js.Value) (result any) {
 		} else {
 			client, err = core.NewClient([]byte(args[1].String()), []byte(args[2].String()))
 		}
+	case "bootstrap-secret", "residual-secret":
+		if client == nil || stream != nil || args[1].Get("byteLength").Int() > 32*1024*1024 {
+			err = errors.New("invalid bootstrap secret request")
+		} else {
+			raw := bytesFrom(args[1])
+			role := "bootstrap"
+			if args[0].String() == "residual-secret" {
+				role = "residual"
+			}
+			err = client.InitSetupGenerator(role, raw)
+			clear(raw)
+		}
+	case "parameter-encrypt":
+		if client == nil || stream != nil {
+			err = errors.New("client unavailable or busy")
+		} else {
+			var level int
+			level, err = strconv.Atoi(args[1].String())
+			if err == nil {
+				var scale float64
+				scale, err = strconv.ParseFloat(args[2].String(), 64)
+				if err == nil {
+					var raw []byte
+					var timings map[string]float64
+					raw, timings, err = client.EncryptParameter(bytesFrom(args[3]), level, scale)
+					if err == nil {
+						m, _ := json.Marshal(timings)
+						data = map[string]any{"bytes": byteArray(raw), "timings": js.Global().Get("JSON").Call("parse", string(m))}
+					}
+				}
+			}
+		}
 	case "profile":
 		if client == nil {
 			err = errors.New("client not initialized")
@@ -80,10 +112,30 @@ func call(_ js.Value, args []js.Value) (result any) {
 		switch args[1].String() {
 		case "export-public":
 			stream, err = client.StartExportPublic()
-		case "setup":
-			stream, err = client.StartSetup()
-		case "provision":
-			stream, err = client.StartProvision([]byte(args[2].String()))
+		case "setup", "setup-parallel":
+			if args[1].String() == "setup-parallel" {
+				stream, err = client.StartSetupParallel()
+			} else {
+				stream, err = client.StartSetup()
+			}
+		case "bootstrap-relinearization":
+			stream, err = client.StartSetupRelinearization("bootstrap")
+		case "bootstrap-galois", "residual-galois":
+			var element uint64
+			element, err = strconv.ParseUint(args[2].String(), 10, 64)
+			if err == nil {
+				role := "bootstrap"
+				if args[1].String() == "residual-galois" {
+					role = "residual"
+				}
+				stream, err = client.StartSetupGalois(role, element)
+			}
+		case "provision", "provision-parallel":
+			if args[1].String() == "provision-parallel" {
+				stream, err = client.StartProvisionParallel([]byte(args[2].String()))
+			} else {
+				stream, err = client.StartProvision([]byte(args[2].String()))
+			}
 		case "sha256", "copy":
 			var size uint64
 			size, err = strconv.ParseUint(args[3].String(), 10, 64)
@@ -111,6 +163,18 @@ func call(_ js.Value, args []js.Value) (result any) {
 		default:
 			err = fmt.Errorf("unknown streaming operation")
 		}
+		if err == nil && len(args) > 4 {
+			var size int
+			size, err = strconv.Atoi(args[4].String())
+			if err == nil {
+				err = stream.ConfigureChunkBytes(size)
+			}
+			if err != nil {
+				stream.Cancel()
+				stream.Next(nil)
+				stream = nil
+			}
+		}
 		if err == nil {
 			operationID++
 			data = strconv.FormatUint(operationID, 10)
@@ -137,6 +201,15 @@ func call(_ js.Value, args []js.Value) (result any) {
 		}
 		if err == nil {
 			data = map[string]any{"type": event.Type, "outputId": event.OutputID, "offset": event.Offset, "bytes": event.Bytes, "sourceId": event.SourceID, "maxBytes": event.MaxBytes, "role": event.Role, "format": event.Format, "sha256": event.SHA256}
+			if event.Type == "bootstrap-init" || event.Type == "residual-init" {
+				ids, _ := json.Marshal(event.Elements)
+				data.(map[string]any)["elements"] = js.Global().Get("JSON").Call("parse", string(ids))
+				data.(map[string]any)["keyBytes"] = event.KeyBytes
+			}
+			if event.Timings != nil {
+				raw, _ := json.Marshal(event.Timings)
+				data.(map[string]any)["timings"] = js.Global().Get("JSON").Call("parse", string(raw))
+			}
 			if event.Data != nil {
 				data.(map[string]any)["chunk"] = byteArray(event.Data)
 			}

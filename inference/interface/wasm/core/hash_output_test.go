@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"math"
 	"os"
 	"strconv"
 	"testing"
@@ -51,6 +52,19 @@ func TestForwardOnlySetupHashesMatchFinalWire(t *testing.T) {
 			}
 		default:
 			t.Fatal("setup must not patch output", event.Type, event.Err)
+		}
+	}
+	for _, phase := range []string{"evaluation", "full"} {
+		sum := 0.0
+		for _, category := range []string{"Hash", "InputWait", "OutputWait", "Active"} {
+			value, exists := stream.timings[phase+category+"Ms"]
+			if !exists || value < 0 {
+				t.Fatalf("invalid phase timing %s%s: %v", phase, category, value)
+			}
+			sum += value
+		}
+		if math.Abs(sum-stream.timings[phase+"WallMs"]) > 0.001 {
+			t.Fatal("phase categories do not partition wall time", phase)
 		}
 	}
 }

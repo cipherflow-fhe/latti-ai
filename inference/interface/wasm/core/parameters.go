@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/cipherflow-fhe/lattigo/clientcontext"
 	"github.com/cipherflow-fhe/lattigo/core/rlwe"
@@ -55,7 +56,13 @@ type parameterArgument struct {
 // Scale and use-site levels come from the signature, independently of Feature
 // input packing. The container's raw ciphertext bytes are native Lattigo v6.
 func (c *Client) StartProvision(plan []byte) (*OutputStream, error) {
-	if c.Task.DeploymentMode != "server_provisioned_runner" || c.encryptor == nil || c.decryptor == nil {
+	return c.startProvision(plan, false)
+}
+func (c *Client) StartProvisionParallel(plan []byte) (*OutputStream, error) {
+	return c.startProvision(plan, true)
+}
+func (c *Client) startProvision(plan []byte, parallel bool) (*OutputStream, error) {
+	if c.Task.DeploymentMode != "server_provisioned_runner" || c.encryptor == nil {
 		return nil, errors.New("parameter mode and setup/restore required")
 	}
 	var arguments []parameterArgument
@@ -114,10 +121,10 @@ func (c *Client) StartProvision(plan []byte) (*OutputStream, error) {
 				if _, err := fmt.Fprintf(manifest, "%s:%s,\"elements\":[", id, raw[:len(raw)-1]); err != nil {
 					return 0, err
 				}
-				maxError, maxCiphertextBytes := 0.0, uint64(0)
+				maxCiphertextBytes := uint64(0)
 				outputID := "parameter-" + strconv.Itoa(index)
 				err = stream.output(outputID, func(sink clientcontext.Sink) (uint64, error) {
-					out := bufio.NewWriterSize(sink, 64*1024)
+					out := bufio.NewWriterSize(sink, min(stream.chunkBytes, 1024*1024))
 					if err := binary.Write(out, binary.LittleEndian, uint64(arg.Count)); err != nil {
 						return 0, err
 					}
@@ -126,48 +133,46 @@ func (c *Client) StartProvision(plan []byte) (*OutputStream, error) {
 						if err := stream.ctx.Err(); err != nil {
 							return 0, err
 						}
-						source := &inputSource{stream: stream, id: fmt.Sprintf("parameter:%d:%d", index, flat), size: uint64(arg.Slots * 8)}
-						raw, err := source.readAt(0, arg.Slots*8)
-						if err != nil {
-							return 0, err
-						}
-						vector := make([]float64, arg.Slots)
-						for i := range vector {
-							value := math.Float64frombits(binary.LittleEndian.Uint64(raw[i*8:]))
-							if math.IsNaN(value) || math.IsInf(value, 0) {
-								return 0, errors.New("nonfinite parameter value")
+						var encoded []byte
+						if parallel {
+							expected := ckks.NewCiphertext(c.Keys.Params, 1, arg.Level).BinarySize()
+							if expected > 16*1024*1024 {
+								return 0, errors.New("parameter ciphertext exceeds worker transfer bound")
 							}
-							vector[i] = value
-						}
-						pt := ckks.NewPlaintext(c.Keys.Params, arg.Level)
-						pt.Scale = rlwe.NewScale(arg.Scale)
-						if err := c.encoder.Encode(vector, pt); err != nil {
-							return 0, err
-						}
-						ciphertext, err := c.encryptor.EncryptNew(pt)
-						if err != nil {
-							return 0, err
-						}
-						decoded := make([]float64, arg.Slots)
-						if err := c.encoder.Decode(c.decryptor.DecryptNew(ciphertext), decoded); err != nil {
-							return 0, err
-						}
-						for i, value := range decoded {
-							error := math.Abs(value - vector[i])
-							if math.IsNaN(error) || math.IsInf(error, 0) || error >= 1e-5 {
-								return 0, errors.New("parameter encoding roundtrip exceeds 1e-5")
+							source := &inputSource{stream: stream, id: fmt.Sprintf("ciphertext:%d:%d", index, flat), size: uint64(expected)}
+							data := make([]byte, expected)
+							_, e := io.ReadFull(source, data)
+							if e != nil {
+								return 0, e
 							}
-							maxError = max(maxError, error)
+							encoded = data
+						} else {
+							source := &inputSource{stream: stream, id: fmt.Sprintf("parameter:%d:%d", index, flat), size: uint64(arg.Slots * 8)}
+							raw, e := source.readAt(0, arg.Slots*8)
+							if e != nil {
+								return 0, e
+							}
+							data, metrics, e := c.EncryptParameter(raw, arg.Level, arg.Scale)
+							if e != nil {
+								return 0, e
+							}
+							for name, value := range metrics {
+								stream.timings[name] += value
+							}
+							encoded = data
 						}
-						length := uint64(ciphertext.BinarySize())
+						length := uint64(len(encoded))
 						maxCiphertextBytes = max(maxCiphertextBytes, length)
+						mark := time.Now()
+						wait, hash := stream.timings["outputWaitMs"], stream.timings["hashMs"]
 						if err := binary.Write(out, binary.LittleEndian, length); err != nil {
 							return 0, err
 						}
-						written, err := ciphertext.WriteTo(out)
-						if err != nil || uint64(written) != length {
-							return 0, errors.New("parameter ciphertext serialization failed")
+						if _, err := out.Write(encoded); err != nil {
+							return 0, err
 						}
+						stream.timings["containerSerializationMs"] += elapsedMs(mark) - (stream.timings["outputWaitMs"] - wait) - (stream.timings["hashMs"] - hash)
+
 						// Persist each index entry alongside its ciphertext; retain no index slice.
 						if flat > 0 {
 							if err := manifest.WriteByte(','); err != nil {
@@ -189,7 +194,7 @@ func (c *Client) StartProvision(plan []byte) (*OutputStream, error) {
 					return 0, err
 				}
 				file, _ := json.Marshal(outputID + ".bin")
-				if _, err := fmt.Fprintf(manifest, `],"file":%s,"verified_count":%d,"encoding_max_abs_error":%g,"max_ciphertext_bytes":%d}`, file, arg.Count, maxError, maxCiphertextBytes); err != nil {
+				if _, err := fmt.Fprintf(manifest, `],"file":%s,"max_ciphertext_bytes":%d}`, file, maxCiphertextBytes); err != nil {
 					return 0, err
 				}
 			}
@@ -199,7 +204,45 @@ func (c *Client) StartProvision(plan []byte) (*OutputStream, error) {
 			if err := manifest.Flush(); err != nil {
 				return 0, err
 			}
-			return manifestSink.(*outputSink).pos, nil
+			return manifestSink.(*outputSink).position(), nil
 		})
 	}), nil
+}
+
+// EncryptParameter encodes and encrypts with the public key, returning native
+// ciphertext bytes. Numerical correctness is checked by tests and acceptance.
+func (c *Client) EncryptParameter(raw []byte, level int, scale float64) ([]byte, map[string]float64, error) {
+	metrics := map[string]float64{}
+	if c.encryptor == nil || level < 0 || level > c.Keys.Params.MaxLevel() || len(raw) != c.Keys.Params.MaxSlots()*8 || math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		return nil, nil, errors.New("invalid parameter encryption request")
+	}
+	mark := time.Now()
+	vector := make([]float64, c.Keys.Params.MaxSlots())
+	for i := range vector {
+		vector[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw[i*8:]))
+		if math.IsNaN(vector[i]) || math.IsInf(vector[i], 0) {
+			return nil, nil, errors.New("nonfinite parameter value")
+		}
+	}
+	metrics["vectorDecodeMs"] = elapsedMs(mark)
+	mark = time.Now()
+	pt := ckks.NewPlaintext(c.Keys.Params, level)
+	pt.Scale = rlwe.NewScale(scale)
+	if err := c.encoder.Encode(vector, pt); err != nil {
+		return nil, nil, err
+	}
+	metrics["encodeMs"] = elapsedMs(mark)
+	mark = time.Now()
+	ciphertext, err := c.encryptor.EncryptNew(pt)
+	if err != nil {
+		return nil, nil, err
+	}
+	metrics["encryptMs"] = elapsedMs(mark)
+	mark = time.Now()
+	encoded, err := ciphertext.MarshalBinary()
+	if err != nil {
+		return nil, nil, err
+	}
+	metrics["ciphertextSerializationMs"] = elapsedMs(mark)
+	return encoded, metrics, nil
 }

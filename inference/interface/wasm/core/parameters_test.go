@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -200,5 +201,171 @@ func TestProvisionRejectsInvalidPlansAndMissingElements(t *testing.T) {
 	}
 	if event.Type != "error" {
 		t.Fatal("short parameter vector accepted", event)
+	}
+}
+
+func TestParallelParameterAssemblyKeepsNativeBytes(t *testing.T) {
+	c, err := NewKeyClient(testParameters(t, "p", 1), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.GenerateKeys(); err != nil {
+		t.Fatal(err)
+	}
+	c.Task.DeploymentMode = "server_provisioned_runner"
+	slots := c.Keys.Params.MaxSlots()
+	scale := c.Keys.Params.DefaultScale().Float64()
+	plan, _ := json.Marshal([]map[string]any{{"id": "weight", "type": "ct", "size": []int{2}, "count": 2, "slots": slots, "level": 1, "scale": scale}})
+	stream, err := c.StartProvisionParallel(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Cancel()
+	if err = stream.ConfigureChunkBytes(1024 * 1024); err != nil {
+		t.Fatal(err)
+	}
+	outputs := map[string]*bytes.Buffer{}
+	reads := 0
+	event := streamEvent(t, stream, nil)
+	for event.Type != "done" {
+		switch event.Type {
+		case "need-input":
+			raw := make([]byte, slots*8)
+			for i := 0; i < slots; i++ {
+				binary.LittleEndian.PutUint64(raw[i*8:], math.Float64bits(float64(reads+1)/8))
+			}
+			encrypted, metrics, e := c.EncryptParameter(raw, 1, scale)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, exists := metrics["verifyMs"]; exists {
+				t.Fatal("parameter encryption performed self verification")
+			}
+			if metrics["encodeMs"] < 0 {
+				t.Fatal(metrics)
+			}
+			if len(encrypted) != event.MaxBytes {
+				t.Fatalf("expected %d, actual %d", event.MaxBytes, len(encrypted))
+			}
+			reads++
+			event, err = stream.NextInput(nil, encrypted, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			continue
+		case "begin-output":
+			outputs[event.OutputID] = new(bytes.Buffer)
+		case "write-chunk":
+			if len(event.Data) > 1024*1024 {
+				t.Fatal("chunk bound")
+			}
+			outputs[event.OutputID].Write(event.Data)
+		case "end-output":
+			sum := sha256.Sum256(outputs[event.OutputID].Bytes())
+			if event.SHA256 != hex.EncodeToString(sum[:]) {
+				t.Fatal("hash differs")
+			}
+		default:
+			t.Fatal(event.Type, event.Err)
+		}
+		event = streamEvent(t, stream, nil)
+	}
+	if reads != 2 {
+		t.Fatal(reads)
+	}
+	var manifest struct {
+		Arguments map[string]map[string]json.RawMessage
+	}
+	if err = json.Unmarshal(outputs["parameter-manifest"].Bytes(), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range manifest.Arguments {
+		for _, field := range []string{"verified_count", "encoding_max_abs_error"} {
+			if _, exists := entry[field]; exists {
+				t.Fatal("obsolete verification metadata", field)
+			}
+		}
+	}
+
+	reader := bytes.NewReader(outputs["parameter-0"].Bytes())
+	var count uint64
+	binary.Read(reader, binary.LittleEndian, &count)
+	for i := 0; i < int(count); i++ {
+		var n uint64
+		binary.Read(reader, binary.LittleEndian, &n)
+		raw := make([]byte, n)
+		reader.Read(raw)
+		ct := ckks.NewCiphertext(c.Keys.Params, 1, 1)
+		if err = ct.UnmarshalBinary(raw); err != nil {
+			t.Fatal(err)
+		}
+		values := make([]float64, slots)
+		if err = c.encoder.Decode(c.decryptor.DecryptNew(ct), values); err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range values {
+			if math.Abs(v-float64(i+1)/8) > 1e-6 {
+				t.Fatal("value differs", v)
+			}
+		}
+	}
+}
+
+func TestParallelLargeParameterReadIsChunked(t *testing.T) {
+	raw, err := os.ReadFile("../src/default-profile.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile struct{ Parameters string }
+	if err = json.Unmarshal(raw, &profile); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewKeyClient([]byte(profile.Parameters), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.GenerateKeys(); err != nil {
+		t.Fatal(err)
+	}
+	c.Task.DeploymentMode = "server_provisioned_runner"
+	slots := c.Keys.Params.MaxSlots()
+	scale := c.Keys.Params.DefaultScale().Float64()
+	value := make([]byte, slots*8)
+	encrypted, _, err := c.EncryptParameter(value, 7, scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encrypted) <= 4*1024*1024 {
+		t.Fatal("fixture must cross the WASM transfer bound")
+	}
+	plan, _ := json.Marshal([]map[string]any{{"id": "poly", "type": "ct", "size": []int{1}, "count": 1, "slots": slots, "level": 7, "scale": scale}})
+	stream, err := c.StartProvisionParallel(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Cancel()
+	reads := 0
+	event := streamEvent(t, stream, nil)
+	for event.Type != "done" {
+		if event.Type == "need-input" {
+			at, _ := strconv.Atoi(event.Offset)
+			if event.MaxBytes > 4*1024*1024 {
+				t.Fatal("unbounded input")
+			}
+			end := at + event.MaxBytes
+			event, err = stream.NextInput(nil, encrypted[at:end], end == len(encrypted))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reads++
+			continue
+		}
+		if event.Type == "error" {
+			t.Fatal(event.Err)
+		}
+		event = streamEvent(t, stream, nil)
+	}
+	if reads != 2 {
+		t.Fatal("expected two bounded reads", reads)
 	}
 }
