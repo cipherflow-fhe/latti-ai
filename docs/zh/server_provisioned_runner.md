@@ -58,6 +58,8 @@ runs/cifar10/task/
 
 `runner/` 是可搬运目录。部署前应检查其中没有 secret key、secret context、H5 模型参数或明文参数文件。
 
+浏览器 WASM 新产物使用共享评估部署：`setup()` 将 `eval_context.bin` 和公开绑定 `manifest.json` 直接写入 `keys/<profileId>/public/`，部署一次；`provisionRunner()` 仅在任务包写入 `evaluation_context.json`，不再携带评估文件。native C++ 可用 `InferenceRunner(taskDir, useGPU, device, evaluationDir)`，命令行可用 `evaluate_browser_task ... --evaluation-directory /shared/public`。共享目录不含私钥；引用和部署 manifest 必须匹配 profile、密钥身份、大小与 SHA-256。Runner 在加载文件的同一次读取中增量验证 SHA-256，反序列化后再次核对实际公钥身份，成功后才允许执行。新引用包必须显式指定部署目录；上图所示 native 自包含旧包保留兼容。原生构建需要 OpenSSL Crypto 开发库（Ubuntu 为 `libssl-dev`）。
+
 `runtime_lazy` 模式下，`task/runner/task_config.json` 会包含：
 
 ```json

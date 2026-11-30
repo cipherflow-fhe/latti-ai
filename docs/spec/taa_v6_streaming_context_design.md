@@ -22,7 +22,7 @@
 | 写 full | state 的 client-only context + SK；不经过 eval 文件，不复制评估键 |
 | 释放 | 断开本 state/stream 的引用；现有外部 handle 按当前所有权规则释放 |
 
-sink 只需 `Write(chunk)`、`Patch(offset uint64, chunk)` 及返回错误；累计位置由 writer 用 `uint64` 维护。native sink 写临时文件，WASM sink 经 Worker 事件等待磁盘确认。块最大 4 MiB；回填只允许覆盖已经预留且位于已写范围内的字段。无需实现通用 VFS 或提前计算所有键大小的规划器。
+sink 只需 `Write(chunk)`、`Patch(offset uint64, chunk)` 及返回错误；累计位置由 writer 用 `uint64` 维护。native sink 写临时文件，WASM sink 经 Worker 事件等待磁盘确认。块最大 4 MiB；回填只允许覆盖已经预留且位于已写范围内的字段。不实现通用 VFS；当前密钥导出依据参数和键计划计算精确 blob 长度，先写长度再写数据，以支持单遍 SHA-256。原 Patch 能力仅供其他需随机写的流使用。
 
 当前 `go_sdk/bootstrap.go` 的 residual→BTP 推导提取到这个纯 Go 可调用的共享位置，原 CGO 入口委托同一实现。保留 degree-16 standard circuit、因子分解深度/scale、LogSlots 和 LogMessageRatio 调整，不维护 native/WASM 两份配置表。
 
@@ -190,3 +190,12 @@ server file import 做空文件、尺寸/分配范围、短读与当前 v6 格�
 新增 `Context.WritePublic` / `RestorePublicFrom` 与浏览器 `exportPublicContext` / `importPublicContext`，复用 CKKSCTX1 的参数、PK 与无评估键 envelope，采用流式 I/O。公钥导入按可信 profile 检查精确大小、参数、键维度、两项 eval 标志为 false 及 EOF，拒绝 full/eval 与附加数据；Context.SecretKey 必须为 nil。full 导出必须显式持有 SK。
 
 浏览器在公钥导入开始即清除旧 SK、PK、encryptor、decryptor，成功后只构建 PK encryptor；失败后也不能保留旧解密能力。导入公钥与模型方公钥 identity 相同，数据方可以批量加密 prefix 输出，无法解密或运行需要私钥自校验的参数 provision。新参数模式输入和参数均由同一模型方公钥加密，评估上下文只交给 Runner，full/SK 只保留模型方。profile 内的键计划描述不表示公钥文件携带评估键。
+
+
+## 按用途恢复与单遍文件哈希（2026-11-30）
+
+浏览器 `restore()` 默认验证 full context SHA-256/profile/公钥身份，只恢复 SK/PK。评估材料保持 deferred，不读取或要求 eval 文件；加密/解密不需要评估键。显式 `restore({evaluationContext:'verify'})` 或 `validateEvaluationContext()` 才读取当前评估文件快照并校验完整 SHA-256，后者要求已恢复的密钥身份与 manifest 相同。恢复返回 manifest、full哈希、原生恢复、identity、eval校验和total各项耗时，deferred 的eval耗时为0。
+
+模型方 `setup()` 直接写最终 key 文件，Go OutputStream 在原始写入中增量计算标准 SHA-256；end-output 在磁盘背压后携带完整摘要。为避免回填头部使摘要失效，blob 长度由现有序列化布局、模数位宽和键计划计算并在写入后严格核对，不生成或保留额外评估键。full/eval/public 格式与原 native reader 兼容。带 Patch 的其他输出不宣称拥有顺序哈希。
+
+provision 参数、索引manifest直接写最终Runner目录，同步哈希并保留所有slot验证。setup在public目录直接生成eval并提交公开manifest，provision仅生成evaluation_context.json引用，不复制或遍历eval。native Runner显式加载共享部署目录，比较profile/身份/大小/哈希，在实际加载的同一读取中完成SHA-256，反序列化后核对公钥身份；不信任之前成功记录。同一兼容profile/密钥可被多个任务复用，旧native自包含包保留兼容。所有生成物最后提交manifest，错误/取消中止writer并清理当前操作；直接写入的密钥清理失败时pending标记必须保留，禁止存在未完成文件却失去恢复标记。

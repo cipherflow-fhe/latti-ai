@@ -273,3 +273,12 @@ BERT split RSS 下降约 66.3%，Pyodide 最大容量由 3076128768 bytes 降至
 交付必须包含独立 WASM ZIP、完整原 ONNX、原图/指标/标签、生成的批量 CSV、独立 pre/post JS、真实 GPU 批量结果密文、配套演示密钥及逐样本 crossing hash。页面重新执行预处理、split、编译、prefix、公钥导入/批量加密、参数 provision、批量解密和后处理；回放不证明新生成的参数 bundle 被 native 执行。生产数据方只能取得 prefix/公共 metadata/仅公钥 context，不能取得汇集双方测试材料的整个交付包。
 
 验收产物在 /tmp，空间不足时只删除已有通过记录的旧产物；报告另存 latti-ai-reports，交付 ZIP 在 taa-delivery，工作区仅保留代码和规范。
+
+
+## 11. 恢复计时与单遍写入更新（2026-11-30）
+
+默认批量链路保持样本数由输入manifest决定。密钥恢复默认只校验/恢复SK/PK，评估上下文延后到实际Runner导出时验证；返回分项timings与deferred/verified状态。调用方可显式使用 `restore({evaluationContext:'verify'})` 或 `validateEvaluationContext()` 完整验证评估文件。
+
+setup/provision直接写最终文件并在Go流中增量计算SHA-256，不再为生成的keys/参数创建完整临时副本后复制或重新读盘计算hash。密钥流通过已知布局写最终前置长度，输出字节格式不变。setup在独立public目录直接生成eval并写公开部署manifest；Runner导出只写绑定profile/身份/大小/SHA-256的evaluation_context.json引用，不读取eval。native Runner显式接收部署目录，同一次文件读取同步哈希，反序列化后验证实际公钥身份；缺失/篡改/错误身份不得执行推理。manifest最后提交，直接输出异常清理保留pending恢复标记。参数slot自解密验证、同一SK/PK、GPU runtime_lazy输入与参数双密文模式均保持。
+
+验收覆盖Retina split=0.9 原图批量完整链路、一次setup、key-only/strict恢复计时、仅公钥输入加密、参数包独立hash及slot覆盖、真实native GPU推理和WASM批量解密全部输出；与11月27日基线比较时间及RSS，不将组合写盘/哈希时间解释为纯加密计算。报告保存在latti-ai-reports，产物在/tmp。

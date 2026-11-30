@@ -48,6 +48,22 @@ Provision 按当前 slot 向量需要的索引读取 H5，每次最多读取 327
 
 完整参数与返回类型见 `dist/index.d.ts`。模型产物返回 `{directory, manifest}` 文件句柄；可选 `outputDirectory` 指定输出父目录，操作会创建独立子目录。
 
+## 密钥恢复与流式写入性能
+
+`restore()` 默认只读取并校验私有 `full_context.bin`、恢复 SK/PK 和密钥身份，不访问评估上下文。返回 `evaluationContextValidation: 'deferred'`，以及 `timings.manifestMs`、`fullContextHashMs`、`restoreKeysMs`、`keyIdentityMs`、`evaluationContextValidationMs` 和 `totalMs`。缺少评估文件不影响仅需 SK/PK 的输入加密、参数编码加密和结果解密能力；`provisionRunner()` 仅绑定部署引用，不读取评估文件；实际可用性由 native Runner 加载时验证。
+
+`restore({evaluationContext: 'verify'})` 同时完整校验评估文件并单独记录耗时；已恢复会话也可调用 `validateEvaluationContext()` 显式检查。验证读取当前文件快照，对比 profile、密钥身份、大小和完整 SHA-256；不依据文件名、mtime 或之前的成功记录跳过校验。默认恢复的 deferred 表示尚未验证该文件，不表示评估上下文可用。
+
+`setup()` 将密钥直接流式写入最终目录，一边写入一边计算完整文件 SHA-256，不再复制临时密钥文件或重新遍历文件计算哈希。密钥 envelope 使用准确的前置长度，不修改 native wire 格式，不通过减少密钥或改变参数来加速；仍逐键生成、有界写入、最后提交 manifest。异常时删除未提交文件，清理失败保留 pending 标记以便下次恢复清理。
+
+`setup()` 返回的 `evaluationContext: {directory, manifest}` 是独立公共部署产物，位于 `keys/<profileId>/public/`：仅含 `eval_context.bin` 和公开 `manifest.json`，后者绑定 `profileId`、`keyIdentity`、字节数（十进制字符串）及 SHA-256。评估上下文直接生成在此目录，不额外复制；`fullContext` 仍在独立 secret 目录，不向 Runner 交付。部署目录由调用方持久保存/上传一次，同一 profile 和同一密钥身份的多个任务可复用。
+
+`provisionRunner()` 直接写参数密文和参数 manifest，同步计算 SHA-256，保留全部 slot 自解密验证。Runner 包包含小文件 `evaluation_context.json`，从受校验的密钥 manifest 绑定已部署的评估上下文，**不包含 eval_context.bin，不打开或遍历它**。返回 `evaluationContext` 引用及 `timings.evaluationContextReferenceMs`、`parameterEncryptionWriteHashMs`、`totalMs`；兼容字段 `evaluationContextCopyValidationMs` 恒为 0。引用提交成功不表示部署文件当前完整，不能据此开始可信计算。
+
+native `InferenceRunner(taskDirectory, useGPU, device, evaluationDirectory)` 显式接收公共部署目录；命令行使用 `--evaluation-directory /shared/evaluation-directory`。Runner 对比任务引用和部署 manifest 的 profile/身份/大小/哈希，读取文件进入原有反序列化缓冲区的同时增量计算 SHA-256；哈希失败立即拒绝，成功后反序列化并核对实际公钥身份，再允许推理。不会为校验额外读盘一遍；后续样本复用已加载 context。新的引用包必须提供部署目录，旧的自包含 native 包仍可读取。独立部署必须先完整接收并提交，再对外提供；权限、传输和可信 manifest 发布由集成方管理。
+
+setup 返回 `timings.generationWriteHashMs`、`totalMs`。以上组合计时包含写入和同步哈希，不声称是纯密码计算时间。
+
 ## 默认主流程：Retina 十样本原图批量验收
 
 默认输入是 `retina_degree8_02/task/client/demo_10/dataset` 的十份眼底、disk、lesion 图像及 `risk_factor_5.xlsx` 原始指标。`label.csv` 仅用于后处理结果指标，不进入模型推理。完整模型为 `model/epoch041.onnx`，切分比例固定 `'0.9'`。
@@ -62,7 +78,7 @@ Provision 按当前 slot 向量需要的索引读取 H5，每次最多读取 327
 | 模型方公开交接 | `exportPrefix({split})` 导出独立 prefix；`exportPublicContext()` 导出 `public_context.bin`，只含 CKKS 参数、公钥，没有评估密钥、私钥。 |
 | 数据方 prefix | `runPrefix({prefix, inputDirectory, inputsManifest})` 只接受独立 prefix，逐样本串行、逐节点按需读取权重。 |
 | 数据方加密 | 仅持有公开任务 metadata 的客户端调用 `importPublicContext({inputFile})`，再 `encryptBatch({mode:'server',inputDirectories,run})`；输入、参数使用同一个模型方公钥。 |
-| native GPU | `evaluate_browser_task --mode server_provisioned_runner --gpu --task-dir ... --batch-manifest ... --output-dir ...`，复用 runner 串行处理批次，结果逐样本写目录。 |
+| native GPU | `evaluate_browser_task --mode server_provisioned_runner --gpu --task-dir ... --batch-manifest ... --output-dir ... --evaluation-directory ...`，复用 runner 串行处理批次，结果逐样本写目录。 |
 | 模型方解密及后处理 | 返回 `<case_id>.result.bin` ZIP；`decryptBatch({mode:'server',outputName,inputFile,inputBatch})` 验证完整样本集合后串行解密，`postprocess_batch()` 计算 accuracy、specificity、sensitivity、AUC。 |
 
 原始 CSV 已不再是默认流程起点。独立 CSV 入口保留供诊断及已有集成使用。新编译的参数模式默认 `input_mode='client_ciphertext'`；显式声明 `plaintext` 的历史任务仍可读取，但不能作为本次加密输入验收。
@@ -136,12 +152,23 @@ LATTI_RETINA_DELIVERY_DIRECTORY=/交付根目录 \
 CHROME_PATH=/path/to/chromium npm run test:delivery
 ```
 
-真实 native GPU 完整验收默认同样是上述十样本批次，临时产物放 `/tmp`。开发 oracle 需 NumPy、ONNX/ORT、Pillow、scikit-learn 及 `xlrd==1.2.0`（资源参考脚本读取 XLSX），这些只供独立数值校验，不属于网页运行依赖：
+真实 native GPU 完整验收默认同样是上述十样本夹具（批量接口不限制为十个样本），临时产物放 `/tmp`。开发 oracle 需 NumPy、ONNX/ORT、Pillow、scikit-learn 及 `xlrd==1.2.0`（资源参考脚本读取 XLSX），这些只供独立数值校验，不属于网页运行依赖：
 
 ```sh
 LATTI_BATCH_ROOT=/tmp/retina-batch-acceptance \
 CHROME_PATH=/path/to/chromium npm run test:model-workflow
 ```
+
+共享部署的开发回归还可运行 `CHROME_PATH=/path/to/chromium node tests/provision-integrity.mjs`，检查多个任务引用同一部署且 provision 不访问评估文件。完整验收生成产物后，运行：
+
+```sh
+python3 tests/shared-evaluation-native.py \
+  --acceptance /tmp/retina-batch-acceptance \
+  --runner /仓库路径/build/tools/evaluate_browser_task \
+  --report /tmp/shared-evaluation-rejections.json
+```
+
+该回归使用真实 native 入口验证缺失、截断、同长度损坏和身份/profile/哈希绑定错误在推理前被拒绝。
 
 `test:batch` 为同义入口，`test:retina-delivery` 为 `test:delivery` 同义入口。历史六模型单样本诊断保留在 `test:legacy-model-workflow -- --models bert,vit,retina,imagenet,yolov5,cifar10 --modes input,parameter`；它不替代原图批量验收。
 
