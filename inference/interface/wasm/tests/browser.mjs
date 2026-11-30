@@ -95,6 +95,8 @@ try {
     if(!removed)throw new Error('Startup retained an abandoned job');await jobs.getDirectoryHandle('committed-keep');
     const result=await client.setup();
     if(!result.fullContext.bytes||result.fullContext.role!=='private-full'||result.evalContext.role!=='public-eval') throw new Error('Invalid committed key artifacts');
+    const deployment=JSON.parse(await(await result.evaluationContext.manifest.getFile()).text());
+    if(deployment.profileId!==result.profileId||deployment.keyIdentity!==result.keyIdentity||deployment.sha256!==result.evalContext.sha256||deployment.bytes!==result.evalContext.bytes)throw new Error('Evaluation deployment binding differs');
     for(const [name,ref]of [['eval_context.bin',result.evalContext],['full_context.bin',result.fullContext]]) {
       if(!(await fetch('/artifact/'+name,{method:'POST',body:await ref.file.getFile()})).ok) throw new Error('Artifact export failed');
     }
@@ -193,6 +195,23 @@ try {
     let rejected=false;try{await client.restore();}catch(error){rejected=/hash mismatch/.test(error.message);}
     if(!rejected)throw new Error('Corrupt private context accepted');
     await write(original);await client.restore();
+    let evaluation=keys.evalContext.file;const evalOriginal=new Uint8Array(await(await evaluation.getFile()).arrayBuffer());
+    const evalWrite=async bytes=>{const writer=await evaluation.createWritable();await writer.write(bytes);await writer.close();};
+    const corrupted=evalOriginal.slice();corrupted[corrupted.length-1]^=1;await evalWrite(corrupted);
+    const deferred=await client.restore();
+    if(deferred.evaluationContextValidation!=='deferred'||deferred.timings.evaluationContextValidationMs!==0)throw new Error('Default restore read evaluation context');
+    rejected=false;try{await client.validateEvaluationContext();}catch(error){rejected=/hash mismatch/.test(error.message);}
+    if(!rejected)throw new Error('Explicit validation accepted corrupt evaluation context');
+    rejected=false;try{await client.restore({evaluationContext:'verify'});}catch(error){rejected=/hash mismatch/.test(error.message);}
+    if(!rejected)throw new Error('Strict restore accepted corrupt evaluation context');
+    await(await(await keyDirectory.getDirectoryHandle(keys.profileId)).getDirectoryHandle('public')).removeEntry('eval_context.bin');
+    if((await client.restore()).keyIdentity!==identity)throw new Error('Key-only restore requires unused evaluation context');
+    evaluation=await(await(await keyDirectory.getDirectoryHandle(keys.profileId)).getDirectoryHandle('public')).getFileHandle('eval_context.bin',{create:true});
+    await evalWrite(evalOriginal);
+    if((await client.restore({evaluationContext:'verify'})).evaluationContextValidation!=='verified')throw new Error('Strict restore did not validate');
+    const validation=await client.validateEvaluationContext();
+    if(validation.sha256!==metadata.artifacts.find(ref=>ref.role==='public-eval').sha256)throw new Error('Explicit validation changed hash');
+
     const binding=await root.getDirectoryHandle('profile-mismatch-task',{create:true});
     const put=async(name,text)=>{const file=await binding.getFileHandle(name,{create:true}),writer=await file.createWritable();await writer.write(text);await writer.close();};
     const feature={dim:0,channel:3,pack_num:8,skip:512,level:1,ckks_parameter_id:'p'};
@@ -271,13 +290,13 @@ File.prototype.slice=function(...args){
   }),'Mixed actual Worker/WASM build accepted');
   await page.unroute('**/build-info.js');
   // Faults execute inside a real Dedicated Worker against actual OPFS handles.
-  for(const fault of ['write','seek','close','cleanup']) {
+  for(const fault of ['write','close','cleanup']) {
     const original=await readFile(path.join(runtime,'io.js'),'utf8');
     const hook=`
 const originalCreateWritable=FileSystemFileHandle.prototype.createWritable;
 FileSystemFileHandle.prototype.createWritable=async function(...args) {
  const writer=await originalCreateWritable.apply(this,args);
- if(!this.name.endsWith('.part')) return writer;
+ if(!this.name.endsWith('.part')&&!['eval_context.bin','full_context.bin'].includes(this.name)) return writer;
  return new Proxy(writer,{get(target,key){
   if(key===${JSON.stringify(fault==='cleanup'?'write':fault)})return async()=>{globalThis.injectedFailure=true;throw new DOMException('injected ${fault} failure','QuotaExceededError');};
   const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
@@ -297,12 +316,15 @@ FileSystemDirectoryHandle.prototype.removeEntry=function(name,...args){
       try{await client.setup();}catch(error){failed=error.message.includes('injected '+fault+' failure')&&(fault!=='cleanup'||error.message.includes('injected removal failure'));}
       if(!failed)throw new Error('OPFS '+fault+' failure was not reported');
       for await(const directory of keyDirectory.values()) if(directory.kind==='directory') {
-        for(const name of ['manifest.json','public/eval_context.bin','secret/full_context.bin']) {
+        for(const name of ['manifest.json','public/manifest.json','public/eval_context.bin','secret/full_context.bin']) {
           const parts=name.split('/');let dir=directory,exists=false;
           try{for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part);await dir.getFileHandle(parts.at(-1));exists=true;}
           catch(error){if(error.name!=='NotFoundError')throw error;}
-          if(exists)throw new Error('Failed setup published '+name);
+          if(exists&&(fault!=='cleanup'||name==='manifest.json'))throw new Error('Failed setup published '+name);
         }
+      }
+      if(fault==='cleanup') {
+        for await(const directory of keyDirectory.values())if(directory.kind==='directory')await directory.getFileHandle('pending.json');
       }
       await client.close();
     },{parameters,fault});

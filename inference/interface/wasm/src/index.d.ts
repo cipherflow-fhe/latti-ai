@@ -75,15 +75,23 @@ export interface DecryptOptions {
   outputDirectory?: FileSystemDirectoryHandle;
 }
 export interface BrowserClient {
-  setup(): Promise<{evalContext: ArtifactRef; fullContext: ArtifactRef; manifest: FileSystemFileHandle; profileId: string; keyIdentity: string}>;
-  restore(): Promise<{profileId: string; keyIdentity: string}>;
+  setup(): Promise<{evalContext: ArtifactRef; fullContext: ArtifactRef; evaluationContext: ArtifactDirectory; manifest: FileSystemFileHandle; profileId: string; keyIdentity: string; timings: {generationWriteHashMs: number; totalMs: number}}>;
+  /** Restore SK/PK only by default; verify evaluation material on explicit request; native Runner verifies its deployed context at load. */
+  restore(options?: {evaluationContext?: 'defer' | 'verify'}): Promise<{
+    profileId: string; keyIdentity: string; evaluationContextValidation: 'deferred' | 'verified';
+    timings: {manifestMs: number; fullContextHashMs: number; restoreKeysMs: number; keyIdentityMs: number; evaluationContextValidationMs: number; totalMs: number};
+  }>;
+  validateEvaluationContext(): Promise<{keyIdentity: string; bytes: string; sha256: string; durationMs: number}>;
   exportPublicContext(options?: {outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactRef>;
   importPublicContext(options: {inputFile: FileSource}): Promise<{profileId: string; keyIdentity: string}>;
   bindTask(clientDirectory: FileSystemDirectoryHandle): Promise<{profileId: string}>;
   encrypt(options: EncryptOptions): Promise<ArtifactRef>;
   decrypt(options: DecryptOptions): Promise<ArtifactRef>;
   decryptOutputs(options: {task: ArtifactDirectory; outputFile: FileSource; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
-  provisionRunner(options: {task: ArtifactDirectory; parameterDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
+  provisionRunner(options: {task: ArtifactDirectory; parameterDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory & {
+    evaluationContext: {schema: 'latti-ai.evaluation-context.v1'; state: 'committed'; profileId: string; keyIdentity: string; file: 'eval_context.bin'; bytes: string; sha256: string};
+    timings: {evaluationContextReferenceMs: number; evaluationContextCopyValidationMs: number; parameterEncryptionWriteHashMs: number; totalMs: number};
+  }>;
   encryptBatch(options: {inputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;
   encryptBatch(options: {mode: 'server'; inputDirectories: Record<string, FileSystemDirectoryHandle>; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle; forceZip64?: boolean}): Promise<BatchResult>;
   decryptBatch(options: {outputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;

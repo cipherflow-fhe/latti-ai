@@ -65,7 +65,8 @@ export async function openBrowserClient({clientDirectory,keyDirectory,profile,on
   catch (error) { settleWorker(error); throw error; }
   const client = {
     setup: () => request('setup'),
-    restore: () => request('restore'),
+    restore: options => request('restore',options),
+    validateEvaluationContext: () => request('validateEvaluationContext'),
     exportPublicContext: options => request('exportPublicContext',options),
     importPublicContext: options => request('importPublicContext',options),
     encrypt: options => request('encrypt',options),

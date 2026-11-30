@@ -156,43 +156,92 @@ async function hashFile(file,directory,name) {
   return (await(await result.get('sha256').handle.getFile()).text()).trim();
 }
 
+async function keyManifest() {
+  const manifest=JSON.parse(await read(keyDirectory,'manifest.json',1024*1024));
+  if(manifest.state!=='committed'||manifest.profile?.profileId!==profile.profileId||JSON.stringify(manifest.profile)!==JSON.stringify(profile))throw new Error('Key manifest profile mismatch');
+  if(keyReady&&manifest.keyIdentity!==keyIdentity)throw new Error('Key manifest identity differs from active keys');
+  return manifest;
+}
+
+function evaluationReference(manifest) {
+  const ref=manifest.artifacts.find(item=>item.role==='public-eval');
+  if(ref?.path!=='public/eval_context.bin'||!/^[a-f0-9]{64}$/.test(ref.sha256||'')||!/^\d+$/.test(ref.bytes||''))throw new Error('Invalid evaluation context reference');
+  return {schema:'latti-ai.evaluation-context.v1',state:'committed',profileId:manifest.profile.profileId,keyIdentity:manifest.keyIdentity,
+    file:'eval_context.bin',bytes:ref.bytes,sha256:ref.sha256};
+}
+
+async function evaluationFile(manifest) {
+  const ref=evaluationReference(manifest);
+  const file=await(await(await keyDirectory.getDirectoryHandle('public')).getFileHandle('eval_context.bin')).getFile();
+  if(String(file.size)!==ref.bytes)throw new Error('Public evaluation context length differs');
+  return {file,ref};
+}
+
+async function validateEvaluationContext() {
+  const start=performance.now(),manifest=await keyManifest();
+  const {file,ref}=await evaluationFile(manifest),job=await jobDirectory(active.jobId+'-evaluation');let failure;
+  try {
+    if(await hashFile(file,job.directory,'hash-eval')!==ref.sha256)throw new Error('Public evaluation context hash mismatch');
+    return {keyIdentity:manifest.keyIdentity,bytes:ref.bytes,sha256:ref.sha256,durationMs:performance.now()-start};
+  }catch(error){failure=error;throw error;}finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
+}
+
+async function copyHashed(source,target,directory,expected) {
+  const file=await fileOf(source);
+  if(expected&&String(file.size)!==expected.bytes)throw new Error('Source file length differs');
+  const outputs=await pump(core,'copy',['',String(file.size)],directory,{bytes:fileSource(file)},check,progress,
+    {target:async id=>{if(id!=='copy')throw new Error('Unexpected copy output');return target;},requireSHA256:true});
+  const result=outputs.get('copy');
+  if(expected&&result.sha256!==expected.sha256)throw new Error('Public evaluation context hash mismatch');
+  return {bytes:String(result.bytes),sha256:result.sha256};
+}
+
 async function setup() {
+  const start=performance.now();
   const publicDir=await keyDirectory.getDirectoryHandle('public',{create:true});
   const privateDir=await keyDirectory.getDirectoryHandle('secret',{create:true});
   await assertAbsent(keyDirectory,'manifest.json');
-  for(const [dir,name] of [[publicDir,'eval_context.bin'],[privateDir,'full_context.bin']]) await assertAbsent(dir,name);
+  await assertAbsent(publicDir,'manifest.json');
+  for(const [dir,name] of [[publicDir,'eval_context.bin'],[privateDir,'full_context.bin']])await assertAbsent(dir,name);
   const job=await jobDirectory(active.jobId),created=[];let failure,committed=false;
   keyReady=false;
   try {
     const pending=await keyDirectory.getFileHandle('pending.json',{create:true});created.push([keyDirectory,'pending.json']);
     await writeFile(pending,JSON.stringify({profileId:profile.profileId,jobId:active.jobId}));
-    const outputs=await pump(core,'setup',[],job.directory,{},check,progress);
-    const refs=[];
-    for(const [id,dir,name,role] of [['eval',publicDir,'eval_context.bin','public-eval'],['full',privateDir,'full_context.bin','private-full']]) {
-      check();const file=await dir.getFileHandle(name,{create:true});created.push([dir,name]);
-      const bytes=await copyFile(outputs.get(id).handle,file,check);
-      if(bytes!==outputs.get(id).bytes) throw new Error('Export size mismatch');
-      const ref=await artifact(dir,name,role,file,profile.profileId);
-      ref.sha256=await hashFile(file,job.directory,'hash-'+id);refs.push(ref);
+    const destinations={eval:[publicDir,'eval_context.bin','public-eval'],full:[privateDir,'full_context.bin','private-full']};
+    const generationStart=performance.now();
+    const outputs=await pump(core,'setup',[],job.directory,{},check,progress,{requireSHA256:true,target:async id=>{
+      const destination=destinations[id];if(!destination)throw new Error('Unexpected setup output');
+      const [dir,name]=destination;const file=await dir.getFileHandle(name,{create:true});created.push([dir,name]);return file;
+    }});
+    const generationWriteHashMs=performance.now()-generationStart,refs=[];
+    for(const [id,[dir,name,role]]of Object.entries(destinations)) {
+      const output=outputs.get(id),ref=await artifact(dir,name,role,output.handle,profile.profileId);
+      if(ref.bytes!==String(output.bytes))throw new Error('Export size mismatch');
+      ref.sha256=output.sha256;refs.push(ref);
     }
     check();
-    const manifest=await keyDirectory.getFileHandle('manifest.json',{create:true});created.push([keyDirectory,'manifest.json']);
     keyIdentity=core('key-identity').data;
-    await writeFile(manifest,JSON.stringify({state:'committed',runtimeVersion:RUNTIME_VERSION,protocolVersion:PROTOCOL_VERSION,profile,keyIdentity,artifacts:refs.map(ref=>({artifactId:ref.artifactId,role:ref.role,path:(ref.role==='private-full'?'secret/':'public/')+ref.file.name,bytes:ref.bytes,sha256:ref.sha256}))})+'\n');
+    const metadata={state:'committed',runtimeVersion:RUNTIME_VERSION,protocolVersion:PROTOCOL_VERSION,profile,keyIdentity,artifacts:refs.map(ref=>({artifactId:ref.artifactId,role:ref.role,path:(ref.role==='private-full'?'secret/':'public/')+ref.file.name,bytes:ref.bytes,sha256:ref.sha256}))};
+    const publicManifest=await publicDir.getFileHandle('manifest.json',{create:true});created.push([publicDir,'manifest.json']);
+    await writeFile(publicManifest,JSON.stringify(evaluationReference(metadata))+'\n');
+    const manifest=await keyDirectory.getFileHandle('manifest.json',{create:true});created.push([keyDirectory,'manifest.json']);
+    await writeFile(manifest,JSON.stringify(metadata)+'\n');
     committed=true;
-    await keyDirectory.removeEntry('pending.json');
-    keyReady=true;
-    return {evalContext:refs[0],fullContext:refs[1],manifest,profileId:profile.profileId,keyIdentity};
-  } catch(error) {
+    await keyDirectory.removeEntry('pending.json');keyReady=true;
+    return {evalContext:refs[0],fullContext:refs[1],evaluationContext:{directory:publicDir,manifest:publicManifest},manifest,profileId:profile.profileId,keyIdentity,
+      timings:{generationWriteHashMs,totalMs:performance.now()-start}};
+  }catch(error){
     failure=error;
-    await cleanupAfter(error,(committed?[]:created).map(([dir,name])=>async()=>{
-      try {await dir.removeEntry(name);} catch(e) {throw setErrorMessage(e,e.message+'; residual key directory/'+name);}
+    await cleanupAfter(error,(committed?[]:[...created].reverse()).map(([dir,name])=>async()=>{
+      // Keep the recovery marker if a directly written key could not be removed.
+      if(name==='pending.json'&&error.cleanupFailed)return;
+      try{await dir.removeEntry(name);}catch(e){error.cleanupFailed=true;throw setErrorMessage(e,e.message+'; residual key directory/'+name);}
     }));
-    try {core('close');core('init-keys',initialParameters,profile.keyPlan.bootstrapping);}
-    catch(resetError) {setErrorMessage(error,error.message+'; client reset: '+resetError.message);runtimeFailure=resetError;}
-    task=undefined;
-    throw error;
-  } finally {await cleanupAfter(failure,[()=>job.cleanup()]);}
+    try{core('close');core('init-keys',initialParameters,profile.keyPlan.bootstrapping);}
+    catch(resetError){setErrorMessage(error,error.message+'; client reset: '+resetError.message);runtimeFailure=resetError;}
+    task=undefined;throw error;
+  }finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
 }
 
 async function openRun(run,contract,caseId) {
@@ -332,6 +381,7 @@ async function decryptOutputs(options) {
 }
 
 async function provisionRunner(options) {
+  const start=performance.now(),timings={};
   const job=await jobDirectory(active.jobId);let producer,destination,retained=false,failure;
   try {
     producer=await openParameterModel(options.task,options.parameterDirectory,active.controller.signal,
@@ -354,42 +404,54 @@ async function provisionRunner(options) {
         return bytes;
       }};
     }});
-    const outputs=await pump(core,'provision',[metadata.plan],work,sources,check,progress);
-    await producer.close();producer=undefined;
     const encrypted=await destination.getDirectoryHandle('encrypted_model_parameters',{create:true});
-    const publicFiles=[];
+    let mark=performance.now();
+    const evaluation=evaluationReference(await keyManifest());
+    const reference=await destination.getFileHandle('evaluation_context.json',{create:true});
+    const referenceHash=await copyHashed(new File([JSON.stringify(evaluation)+'\n'],'evaluation_context.json'),reference,work);
+    timings.evaluationContextReferenceMs=performance.now()-mark;
+    timings.evaluationContextCopyValidationMs=0;mark=performance.now();
+    const outputs=await pump(core,'provision',[metadata.plan],work,sources,check,progress,{requireSHA256:true,target:async id=>{
+      if(id==='parameter-manifest')return encrypted.getFileHandle('manifest.json',{create:true});
+      const match=/^parameter-(\d+)$/.exec(id);
+      if(!match||Number(match[1])>=plan.length)throw new Error('Unexpected parameter output');
+      return encrypted.getFileHandle(id+'.bin',{create:true});
+    }});
+    timings.parameterEncryptionWriteHashMs=performance.now()-mark;
+    await producer.close();producer=undefined;
+    const publicFiles=[['evaluation_context.json',reference]],streamHashes=new Map([['evaluation_context.json',referenceHash.sha256]]);
     for(const [name,bytes]of Object.entries(metadata.files)) {
-      const file=await destination.getFileHandle(safeName(name),{create:true});await copyFile(bytes,file,check);publicFiles.push([name,file]);
+      const file=await destination.getFileHandle(safeName(name),{create:true});
+      const copied=await copyHashed(bytes,file,work);streamHashes.set(name,copied.sha256);publicFiles.push([name,file]);
     }
     const graph=await destination.getFileHandle('nn_layers_ct_0.json',{create:true});
-    await writeFile(graph,metadata.publicGraph);publicFiles.push(['nn_layers_ct_0.json',graph]);
+    const graphHash=await copyHashed(new File([metadata.publicGraph],'nn_layers_ct_0.json'),graph,work);
+    streamHashes.set('nn_layers_ct_0.json',graphHash.sha256);publicFiles.push(['nn_layers_ct_0.json',graph]);
     for(let index=0;index<plan.length;index++) {
-      const name=`parameter-${index}.bin`,file=await encrypted.getFileHandle(name,{create:true});
-      await copyFile(outputs.get('parameter-'+index).handle,file,check);publicFiles.push(['encrypted_model_parameters/'+name,file]);
+      const name=`parameter-${index}.bin`;
+      const output=outputs.get('parameter-'+index);publicFiles.push(['encrypted_model_parameters/'+name,output.handle]);
+      streamHashes.set('encrypted_model_parameters/'+name,output.sha256);
     }
-    const storeManifest=await encrypted.getFileHandle('manifest.json',{create:true});
-    await copyFile(outputs.get('parameter-manifest').handle,storeManifest,check);
-    publicFiles.push(['encrypted_model_parameters/manifest.json',storeManifest]);
-    const publicKeys=await keyDirectory.getDirectoryHandle('public'),evaluation=await destination.getFileHandle('eval_context.bin',{create:true});
-    await copyFile(await publicKeys.getFileHandle('eval_context.bin'),evaluation,check);publicFiles.push(['eval_context.bin',evaluation]);
-    const stagedManifest=await work.getFileHandle('runner-manifest.part',{create:true});
-    const writer=await stagedManifest.createWritable();let index=0;
+    const storeManifest=outputs.get('parameter-manifest');
+    publicFiles.push(['encrypted_model_parameters/manifest.json',storeManifest.handle]);
+    streamHashes.set('encrypted_model_parameters/manifest.json',storeManifest.sha256);
+    const manifest=await destination.getFileHandle('manifest.json',{create:true});
+    const writer=await manifest.createWritable();let index=0;
     try {
       const header=JSON.stringify({schema:'latti-ai.browser-runner.v1',state:'committed',
         deploymentMode:'server_provisioned_runner',parameterLoadingMode:'runtime_lazy',profileId:profile.profileId,keyIdentity,
         runtimeMetrics:metadata.runtimeMetrics});
       await writer.write(header.slice(0,-1)+',"files":{');
       for(const [name,file]of publicFiles) {
-        const snapshot=await file.getFile(),hashWork=await work.getDirectoryHandle('hash-'+index,{create:true});
-        const hash=await pump(core,'sha256',['',String(snapshot.size)],hashWork,{bytes:fileSource(file)},check,progress);
-        const entry={bytes:String(snapshot.size),sha256:await(await hash.get('sha256').handle.getFile()).text()};
+        const snapshot=await file.getFile();
+        const digest=streamHashes.get(name);
+        if(!digest)throw new Error('Missing generated file digest');
+        const entry={bytes:String(snapshot.size),sha256:digest};
         await writer.write((index++?',':'')+JSON.stringify(name)+':'+JSON.stringify(entry));
       }
-      await writer.write('}}\n');await writer.close();
+      await writer.write('}}\n');check();await writer.close();
     }catch(error){await writer.abort().catch(()=>{});throw error;}
-    const manifest=await destination.getFileHandle('manifest.json',{create:true});check();
-    await copyFile(stagedManifest,manifest,check);
-    retained=true;return {directory:destination,manifest};
+    retained=true;timings.totalMs=performance.now()-start;return {directory:destination,manifest,evaluationContext:evaluation,timings};
   }catch(error){failure=error;throw error;}finally {
     const actions=[];
     if(producer)actions.push(()=>producer.close());
@@ -553,7 +615,7 @@ async function operate(type,options) {
       try {published=JSON.parse(await read(keyDirectory,'manifest.json',1024*1024)).state==='committed';}
       catch(error){if(error.name!=='NotFoundError'&&!(error instanceof SyntaxError))throw error;}
       if(!published) {
-        for(const [sub,name]of [['public','eval_context.bin'],['secret','full_context.bin']]) {
+        for(const [sub,name]of [['public','manifest.json'],['public','eval_context.bin'],['secret','full_context.bin']]) {
           try {await(await keyDirectory.getDirectoryHandle(sub)).removeEntry(name);}
           catch(error){if(error.name!=='NotFoundError')throw error;}
         }
@@ -567,28 +629,35 @@ async function operate(type,options) {
   if(type==='bindTask') return bindTask(options.clientDirectory);
   if(type==='setup') return setup();
   if(type==='restore') {
-    keyReady=false;
-    const manifest=JSON.parse(await read(keyDirectory,'manifest.json',1024*1024));
-    if(manifest.state!=='committed'||manifest.profile?.profileId!==profile.profileId||JSON.stringify(manifest.profile)!==JSON.stringify(profile)) throw new Error('Key manifest profile mismatch');
+    if(options.evaluationContext!==undefined&&!['defer','verify'].includes(options.evaluationContext))throw new Error('Unknown evaluation context validation mode');
+    keyReady=false;keyIdentity=undefined;
+    const start=performance.now(),timings={};
+    let mark=performance.now();const manifest=await keyManifest();timings.manifestMs=performance.now()-mark;
     const full=manifest.artifacts.find(ref=>ref.role==='private-full');
-    if(full?.path!=='secret/full_context.bin') throw new Error('Invalid full context reference');
-    const dir=await keyDirectory.getDirectoryHandle('secret'),file=await(await dir.getFileHandle('full_context.bin')).getFile();
-    if(String(file.size)!==full.bytes||file.size>64*1024*1024) throw new Error('Full context size exceeds profile bound');
-    const job=await jobDirectory(active.jobId);
-    let failure;
+    if(full?.path!=='secret/full_context.bin'||!/^[a-f0-9]{64}$/.test(full.sha256||''))throw new Error('Invalid full context reference');
+    const file=await(await(await keyDirectory.getDirectoryHandle('secret')).getFileHandle('full_context.bin')).getFile();
+    if(String(file.size)!==full.bytes||file.size>64*1024*1024)throw new Error('Full context size exceeds profile bound');
+    const job=await jobDirectory(active.jobId);let failure;
     try {
-      if(full.sha256&&await hashFile(file,job.directory,'hash-full')!==full.sha256)throw new Error('Full key context hash mismatch');
+      mark=performance.now();
+      if(await hashFile(file,job.directory,'hash-full')!==full.sha256)throw new Error('Full key context hash mismatch');
+      timings.fullContextHashMs=performance.now()-mark;mark=performance.now();
       await pump(core,'restore',['',String(file.size)],job.directory,{full:fileSource(file)},check,progress);
+      timings.restoreKeysMs=performance.now()-mark;mark=performance.now();
       keyIdentity=core('key-identity').data;
-      if(manifest.keyIdentity&&manifest.keyIdentity!==keyIdentity)throw new Error('Restored key identity differs');
-      const publicRef=manifest.artifacts.find(ref=>ref.role==='public-eval');
-      const publicDirectory=await keyDirectory.getDirectoryHandle('public'),publicFile=await publicDirectory.getFileHandle('eval_context.bin');
-      if(String((await publicFile.getFile()).size)!==publicRef?.bytes)throw new Error('Public evaluation context length differs');
-      if(publicRef.sha256&&await hashFile(publicFile,job.directory,'hash-eval')!==publicRef.sha256)throw new Error('Public evaluation context hash mismatch');
-    }
-    catch(error) {failure=error;throw error;} finally {await cleanupAfter(failure,[()=>job.cleanup()]);}
+      if(manifest.keyIdentity!==keyIdentity)throw new Error('Restored key identity differs');
+      timings.keyIdentityMs=performance.now()-mark;mark=performance.now();
+      timings.evaluationContextValidationMs=0;
+      if(options.evaluationContext==='verify'){await validateEvaluationContext();timings.evaluationContextValidationMs=performance.now()-mark;}
+      timings.totalMs=performance.now()-start;
+    }catch(error){failure=error;keyIdentity=undefined;throw error;}
+    finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
     keyReady=true;
-    return {profileId:profile.profileId,keyIdentity};
+    return {profileId:profile.profileId,keyIdentity,timings,evaluationContextValidation:options.evaluationContext==='verify'?'verified':'deferred'};
+  }
+  if(type==='validateEvaluationContext') {
+    if(!keyReady)throw new Error('Restore keys before evaluation context validation');
+    return validateEvaluationContext();
   }
   if(type==='exportPublicContext'||type==='importPublicContext') {
     const importing=type==='importPublicContext';
@@ -627,7 +696,7 @@ async function operate(type,options) {
   throw new Error('Unknown command');
 }
 
-const commands=new Set(['open','bindTask','setup','restore','exportPublicContext','importPublicContext','encrypt','decrypt','decryptOutputs','provisionRunner','encryptBatch','decryptBatch','close']);
+const commands=new Set(['open','bindTask','setup','restore','validateEvaluationContext','exportPublicContext','importPublicContext','encrypt','decrypt','decryptOutputs','provisionRunner','encryptBatch','decryptBatch','close']);
 onmessage=({data})=>{
   if(!data||data.protocolVersion!==PROTOCOL_VERSION||!Number.isSafeInteger(data.requestId)||data.requestId<=0||typeof data.jobId!=='string'||typeof data.type!=='string') {
     send('error',data?.requestId||0,data?.jobId||sessionJobId,{code:'PROTOCOL_ERROR',phase:'protocol',message:'Invalid protocol v2 envelope',retryable:false});return;
