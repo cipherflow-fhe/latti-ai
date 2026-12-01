@@ -60,7 +60,7 @@ export async function browserHarness(artifacts,mounts={}) {
       const request=pending.get(id);pending.delete(id);request?.reject(error);
     });
   });
-  const rss={sampleIntervalMs:250,samples:0,rendererPeakKiB:0,chromeProcessesPeakKiB:0,
+  const rss={sampleIntervalMs:Number(process.env.LATTI_MEMORY_SAMPLE_MS||250),samples:0,rendererPeakKiB:0,chromeProcessesPeakKiB:0,
     jsHeapPeakBytes:0,workerJSHeapPeakBytes:0,externalArrayBufferPeakBytes:0,embedderHeapPeakBytes:0,jsHeapSamples:0,heapSampleErrors:0,
     limitBytes:4294967296,baselineRendererKiB:null,baselineChromeKiB:null,
     maxSampleGapMs:0,processReadErrors:0,observations:[]};let sampling=false,heapSampling=false,lastSample,heapPending;

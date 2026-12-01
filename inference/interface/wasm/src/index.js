@@ -1,6 +1,7 @@
 import {BUILD_INFO} from './build-info.js';
 export {openBrowserModelTools} from './model.js';
 export {exportTensorCSV} from './tensor.js';
+export {runProcessingBatch} from './processing.js';
 
 export async function openBrowserClient({clientDirectory,keyDirectory,profile,onProgress,onArtifact}) {
   if (!globalThis.isSecureContext) throw new Error('A secure browser context is required');

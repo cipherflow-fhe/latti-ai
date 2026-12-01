@@ -37,16 +37,21 @@ function resizeRGB(pixels, width, height) {
   return output;
 }
 
-async function readImage(handle, mask = false) {
+async function readImage(handle, mask = false, io) {
+  const file = io ? await io.file(handle) : await handle.getFile();
+  return io ? io.compute(() => decodeImage(file, mask, handle.name)) : decodeImage(file, mask, handle.name);
+}
+
+async function decodeImage(file, mask, name) {
   let image, canvas;
   try {
-    image = await createImageBitmap(await handle.getFile(), {imageOrientation: 'none', colorSpaceConversion: 'none'});
+    image = await createImageBitmap(file, {imageOrientation: 'none', colorSpaceConversion: 'none'});
     canvas = new OffscreenCanvas(image.width, image.height);
     const context = canvas.getContext('2d', {willReadFrequently: true});
     context.drawImage(image, 0, 0);
     const pixels = context.getImageData(0, 0, image.width, image.height).data;
     for (let i = 0; i < pixels.length; i += 4) {
-      if (pixels[i + 3] !== 255) throw Error('An opaque image is required: ' + handle.name);
+      if (pixels[i + 3] !== 255) throw Error('An opaque image is required: ' + name);
       // Python thresholds the source mask BEFORE resizing, independently per channel.
       if (mask) for (let c = 0; c < 3; c++) pixels[i + c] = pixels[i + c] > 80 ? 255 : 0;
     }
@@ -66,8 +71,8 @@ const elements = (node, name) => Array.from(node.getElementsByTagNameNS('*', nam
 const richText = node => elements(node, 't').map(part => part.textContent).join('');
 
 // Read the central directory, so ZIP entries with a trailing data descriptor work.
-async function openXLSX(file) {
-  const buffer = await file.arrayBuffer(), view = new DataView(buffer), bytes = new Uint8Array(buffer);
+async function openXLSX(buffer) {
+  const view = new DataView(buffer), bytes = new Uint8Array(buffer);
   const decoder = new TextDecoder(), entries = new Map();
   let end = bytes.length - 22;
   for (; end >= Math.max(0, bytes.length - 65557); end--)
@@ -143,17 +148,8 @@ function patientID(filename) {
   return name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
 }
 
-async function writeCSV(directory, name, rows) {
-  const handle = await directory.getFileHandle(name, {create: true});
-  const writer = await handle.createWritable();
-  try {
-    for (const row of rows) await writer.write(Array.from(row).join(',') + '\n');
-    await writer.close();
-    return handle;
-  } catch (error) { await writer.abort().catch(() => {}); throw error; }
-}
-
-export async function preprocess_batch({inputDirectory, outputDirectory, normalize = true}) {
+async function prepareBatch({inputDirectory, normalize = true, outputFormat = 'bin'}, io) {
+  if(!['bin','csv'].includes(outputFormat))throw Error('Invalid preprocessing output format');
   const files = [];
   const names = new Set();
   const images = await inputDirectory.getDirectoryHandle('images');
@@ -163,27 +159,29 @@ export async function preprocess_batch({inputDirectory, outputDirectory, normali
     names.add(name.toLowerCase()); files.push(file);
   }
   files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  if (!files.length) return [];
-  const factors = await readClinicalFactors(await (await inputDirectory.getFileHandle('risk_factor_5.xlsx')).getFile());
+  if (!files.length) throw Error('Empty image directory');
+  const clinicalBytes=await io.read(await inputDirectory.getFileHandle('risk_factor_5.xlsx'));
+  const factors=await io.compute(()=>readClinicalFactors(clinicalBytes));
   const diskDirectory = await inputDirectory.getDirectoryHandle('disk');
   const lesionDirectory = await inputDirectory.getDirectoryHandle('lesion');
   const samples = [];
   // Validate all associations before writing this batch.
   for (const image of files) {
+    io.check();
     const stem = image.name.replace(imageExtension, ''), pid = patientID(image.name);
     if (!factors.has(pid)) throw Error(image.name + ': patient ' + pid + ' missing from risk_factor_5.xlsx');
-    samples.push({image, name: stem + '.csv', clinical: factors.get(pid),
+    samples.push({image, name: stem + (outputFormat==='bin'?'.bin':'.csv'), clinical: factors.get(pid),
       disk: await diskDirectory.getFileHandle(stem + '_disk.jpg'),
       lesion: await lesionDirectory.getFileHandle(stem + '_lesion.jpg')});
   }
-  const destinations = {};
-  for (const name of ['input_0', 'input_1', 'input_2'])
-    destinations[name] = await outputDirectory.getDirectoryHandle(name, {create: true});
-  const outputs = [];
-  for (const sample of samples) {
+  return {jobs:samples, context:{normalize,outputFormat}, state:{outputFormat}};
+}
+
+async function processSample(sample,{normalize,outputFormat},io) {
     try {
-      const rgb = await readImage(sample.image), disk = await readImage(sample.disk, true), lesion = await readImage(sample.lesion, true);
-      const rows = Array.from({length: 5}, () => new Float32Array(area));
+      const rgb = await readImage(sample.image,false,io), disk = await readImage(sample.disk,true,io), lesion = await readImage(sample.lesion,true,io);
+      const tensor=await io.compute(()=>{
+      const tensor=new Float32Array(5*area),rows = Array.from({length: 5}, (_,i) => tensor.subarray(i*area,(i+1)*area));
       for (let i = 0; i < area; i++) {
         for (let c = 0; c < 3; c++) {
           const value = Math.fround(rgb[i * 3 + c] / 255);
@@ -195,22 +193,58 @@ export async function preprocess_batch({inputDirectory, outputDirectory, normali
           rows[channel][i] = channel === 3 ? 1 - binary : binary;
         }
       }
-      outputs.push({
-        input_0: await writeCSV(destinations.input_0, sample.name, rows),
-        input_1: await writeCSV(destinations.input_1, sample.name, [sample.clinical.nonInv]),
-        input_2: await writeCSV(destinations.input_2, sample.name, [sample.clinical.inv]),
-      });
+      return tensor;});
+      const rows=Array.from({length:5},(_,i)=>tensor.subarray(i*area,(i+1)*area));
+      if(outputFormat==='bin'){
+        const data={input_0:tensor,input_1:new Float32Array(sample.clinical.nonInv),input_2:new Float32Array(sample.clinical.inv)};
+        const sampleDescriptors={},sampleFiles={};
+        for(const [name,values]of Object.entries(data)){
+          // All interchange bytes are little endian, independent of the host.
+          const bytes=await io.compute(()=>{
+            const bytes=new Uint8Array(values.length*4),view=new DataView(bytes.buffer);
+            for(let i=0;i<values.length;i++){if(!Number.isFinite(values[i]))throw Error('Nonfinite input tensor');view.setFloat32(i*4,values[i],true);}
+            return bytes;
+          });
+          const handle=await io.write(name+'/'+sample.name,bytes);
+          sampleFiles[name]=handle;
+          sampleDescriptors[name]={file:name+'/'+sample.name,format:'raw',order:'C',byte_order:'little',bytes:bytes.length,
+            sha256:await io.hash(bytes)};
+        }
+        return {case_id:sample.name.slice(0,-4),files:sampleFiles,descriptors:sampleDescriptors};
+      }else {
+        const files={};
+        for(const [name,values]of Object.entries({input_0:rows,input_1:[sample.clinical.nonInv],input_2:[sample.clinical.inv]}))
+          files[name]=await io.write(name+'/'+sample.name,values.map(row=>Array.from(row).join(',')+'\n').join(''));
+        return {case_id:sample.name.slice(0,-4),name:sample.name,files};
+      }
     } catch (error) { throw new Error(sample.image.name + ': ' + error.message, {cause: error}); }
-  }
-  const shapes = {input_0: [1,5,512,512], input_1: [1,2], input_2: [1,3]};
-  const manifest = {schema: 'latti-ai.raw-input-batch.v1', samples: samples.map(sample => ({
-    case_id: sample.name.slice(0, -4),
-    inputs: Object.keys(shapes).map(name => ({name, csv: name + '/' + sample.name,
-      shape: shapes[name], axes: name === 'input_0' ? ['N','C','H','W'] : ['N','F'], dtype: 'float32'})),
+}
+async function finishBatch(results,{outputFormat},io) {
+  const shapes={input_0:[1,5,512,512],input_1:[1,2],input_2:[1,3]};
+  const manifest={schema:outputFormat==='bin'?'latti-ai.raw-input-batch.v2':'latti-ai.raw-input-batch.v1',samples:results.map(sample=>({
+    case_id:sample.case_id,inputs:Object.keys(shapes).map(name=>({name,...(outputFormat==='bin'?sample.descriptors[name]:{csv:name+'/'+sample.name}),
+      shape:shapes[name],axes:name==='input_0'?['N','C','H','W']:['N','F'],dtype:'float32'}))
   }))};
-  const handle = await outputDirectory.getFileHandle('inputs.json', {create:true});
-  const writer = await handle.createWritable();
-  try { await writer.write(JSON.stringify(manifest, null, 2) + '\n'); await writer.close(); }
-  catch(error) { await writer.abort().catch(()=>{}); throw error; }
-  return {count: String(samples.length), inputDirectories: destinations, inputsManifest: handle, samples: outputs};
+  const inputDirectories={};
+  for(const name of Object.keys(shapes))inputDirectories[name]=await io.directory.getDirectoryHandle(name);
+  const inputsManifest=await io.write('inputs.json',JSON.stringify(manifest,null,2)+'\n');
+  return {count:String(results.length),inputDirectories,inputsManifest,samples:results.map(sample=>sample.files)};
+}
+
+export const processing={prepareBatch,processSample,finishBatch};
+
+// Keep this uploaded script usable on its own. The packaged execution layer
+// supplies timed, chunked OPFS I/O and Workers through the lifecycle above.
+export async function preprocess_batch(options) {
+  const directory=options.outputDirectory;
+  const io={directory,check:()=>{},file:h=>h.getFile(),read:async h=>(await h.getFile()).arrayBuffer(),compute:f=>f(),
+    hash:async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join(''),
+    async write(path,data){let dir=directory;const parts=path.split('/');for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part,{create:true});
+      const handle=await dir.getFileHandle(parts.at(-1),{create:true}),writer=await handle.createWritable();
+      try{if(typeof data==='string')await writer.write(data);else for(let at=0;at<data.length;at+=1048576)await writer.write(data.subarray(at,at+1048576));await writer.close();return handle;}
+      catch(error){await writer.abort().catch(()=>{});throw error;}
+    }};
+  const {jobs,context,state}=await prepareBatch(options,io),results=[];
+  for(const job of jobs)results.push(await processSample(job,context,io));
+  return finishBatch(results,state,io);
 }

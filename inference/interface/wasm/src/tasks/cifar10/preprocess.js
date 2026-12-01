@@ -104,3 +104,35 @@ export async function preprocessDirectory({inputDirectory,outputDirectory,check=
     throw error;
   }
 }
+
+// Generic binary preprocessing: shape/resize/normalization stay task-owned.
+export const processing={
+  async prepareBatch({inputDirectory},io){
+    const jobs=[],names=new Set();
+    for await(const file of inputDirectory.values()){
+      io.check();if(file.kind!=='file'||!/\.(png|jpe?g)$/i.test(file.name))continue;
+      const name=safeName(file.name.replace(/\.(png|jpe?g)$/i,'.bin')),key=name.normalize('NFC').toLowerCase();
+      if(names.has(key))throw Error('Duplicate image basename: '+file.name);names.add(key);jobs.push({file,name});
+      if(jobs.length>100000)throw Error('METADATA_BUDGET_EXCEEDED');
+    }
+    if(!jobs.length)throw Error('Empty image directory');
+    jobs.sort((a,b)=>a.file.name<b.file.name?-1:a.file.name>b.file.name?1:0);
+    return {jobs,context:{},state:{}};
+  },
+  async processSample({file,name},context,io){
+    const source=await io.file(file);
+    const bytes=await io.compute(async()=>{
+      const {pixels,width,height}=await decodeRGB(source),values=normalizeRGB(resizeRGB(pixels,width,height));
+      const bytes=new Uint8Array(values.length*4),view=new DataView(bytes.buffer);
+      for(let i=0;i<values.length;i++){if(!Number.isFinite(values[i]))throw Error('Nonfinite input tensor');view.setFloat32(i*4,values[i],true);}
+      return bytes;
+    });
+    await io.write('input_0/'+name,bytes);
+    return {case_id:name.slice(0,-4),inputs:[{name:'input_0',file:'input_0/'+name,format:'raw',order:'C',byte_order:'little',dtype:'float32',
+      shape:[1,3,32,32],axes:['N','C','H','W'],bytes:bytes.length,sha256:await io.hash(bytes)}]};
+  },
+  async finishBatch(samples,state,io){
+    const inputsManifest=await io.write('inputs.json',JSON.stringify({schema:'latti-ai.raw-input-batch.v2',samples},null,2)+'\n');
+    return {count:String(samples.length),inputsManifest,inputDirectories:{input_0:await io.directory.getDirectoryHandle('input_0')}};
+  },
+};

@@ -217,3 +217,45 @@ export function uploadProcessingScripts(options: {
   postprocessFile: FileSource;
 }): Promise<ArtifactDirectory>;
 export function exportTensorCSV(options: {inputFile: FileSource; tensor: RawTensor; outputFile: FileSystemFileHandle; check?: () => void}): Promise<void>;
+
+/** Local accumulated work across lanes; these fields are not batch wall times. */
+export interface ProcessingWork {
+  readMs: number; computeMs: number; hashMs: number; writeMs: number; closeMs: number;
+  readBytes: number; writeBytes: number; filesWritten: number; syncFiles: number;
+}
+export interface ProcessingIO {
+  readonly directory: FileSystemDirectoryHandle;
+  readonly lane: number;
+  readonly metrics: ProcessingWork;
+  check(): void;
+  file(source: FileSource): Promise<File>;
+  read(source: FileSource, format?: 'bytes'): Promise<ArrayBuffer>;
+  read(source: FileSource, format: 'text'): Promise<string>;
+  compute<T>(action: () => T | Promise<T>): Promise<T>;
+  hash(bytes: BufferSource): Promise<string>;
+  /** Safe relative path; writes at most 1 MiB per chunk, OPFS sync in Workers. */
+  write(path: string, data: string | Uint8Array): Promise<FileSystemFileHandle>;
+}
+export interface ProcessingModule<Job, Context, State, Sample, Result> {
+  processing: {
+    prepareBatch(options: Record<string, unknown>, io: ProcessingIO): Promise<{jobs: Job[]; context: Context; state: State}>;
+    initialize?(context: Context, io: ProcessingIO): Context | Promise<Context>;
+    /** Return small descriptors/statistics; write large tensors through io. */
+    processSample(job: Job, context: Context, io: ProcessingIO): Sample | Promise<Sample>;
+    finishBatch(samples: Sample[], state: State, io: ProcessingIO): Result | Promise<Result>;
+    /** Release per-lane runtime resources, including after cancellation. */
+    dispose?(context: Context, io: ProcessingIO): void | Promise<void>;
+  };
+}
+export interface ProcessingTimings {
+  workers: 1 | 2 | 4; prepareMs: number; initializationMs: number; samplesMs: number;
+  finalizeMs: number; cleanupMs: number; totalMs: number; peakOutstanding: number; completed: number;
+  coordinator: ProcessingWork; lanes: ProcessingWork[]; work: ProcessingWork;
+}
+/** Trusted module; requires the generic lifecycle above. Each batch owns a new output subdirectory. */
+export function runProcessingBatch<Result = Record<string, unknown>>(options: {
+  moduleURL: string; options?: Record<string, unknown>; outputDirectory: FileSystemDirectoryHandle;
+  /** Defaults to 4; may be reduced to 1 or 2 for individual tasks. */
+  workers?: 1 | 2 | 4; signal?: AbortSignal;
+  onProgress?: (event: {type: 'processing'; completed: number; total: number; workers: number}) => void;
+}): Promise<Result & {directory: FileSystemDirectoryHandle; timings: ProcessingTimings}>;

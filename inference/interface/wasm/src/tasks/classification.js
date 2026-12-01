@@ -57,3 +57,46 @@ export async function classify({results,labels,report,classes,check=()=>{}}) {
     return {total,correct,accuracy:correct/total};
   } catch(error) {await writer.abort().catch(()=>{});throw error;}
 }
+
+// Shared per-sample execution for classification tasks. Keep global label/case
+// validation in the coordinator; each Worker sees only one result descriptor.
+export function classificationProcessing(classes) {
+  return {
+    async prepareBatch({inputDirectory,results,labelFile,labels},io){
+      const directory=inputDirectory||results.directory,table=new Map(),names=new Set();
+      for await(const line of lines(await io.file(labelFile||labels))){
+        io.check();const {case_id:id,label}=JSON.parse(line);safeName(id);const key=id.normalize('NFC').toLowerCase();
+        if(names.has(key)||!Number.isInteger(label)||label<0||label>=classes)throw Error('Invalid or duplicate label: '+id);
+        names.add(key);table.set(id,label);if(table.size>100000)throw Error('METADATA_BUDGET_EXCEEDED');
+      }
+      if(!table.size)throw Error('Empty labels');
+      const manifest=JSON.parse(await io.read(results?.manifest||await directory.getFileHandle('manifest.json'),'text'));
+      if(manifest.state!=='committed')throw Error('Results are not committed');
+      const jobs=[],seen=new Set();
+      for await(const line of lines(await io.file(await directory.getFileHandle(safeName(manifest.entries))))){
+        io.check();const record=JSON.parse(line),id=safeName(record.case_id);safeName(record.path);
+        if(seen.has(id)||!table.has(id)||record.role!=='plaintext')throw Error('Missing label or duplicate result: '+id);
+        seen.add(id);jobs.push({record,label:table.get(id),file:await directory.getFileHandle(record.path)});
+      }
+      if(!jobs.length||jobs.length!==table.size||String(jobs.length)!==manifest.count)throw Error('Label/result case sets differ');
+      return {jobs,context:{classes},state:{}};
+    },
+    async processSample({record,label,file},context,io){
+      const source=await io.file(file);if(String(source.size)!==String(record.bytes))throw Error('Result size mismatch');
+      let logits;
+      if(record.format==='raw'){
+        if(record.dtype!=='float64'||record.byte_order!=='little'||record.order!=='C'||source.size!==context.classes*8||record.shape.reduce((a,b)=>a*b,1)!==context.classes)throw Error('Invalid logits tensor');
+        const bytes=await io.read(source);if(record.sha256&&await io.hash(bytes)!==record.sha256)throw Error('Tensor SHA-256 mismatch');
+        const view=new DataView(bytes);logits=Array.from({length:context.classes},(_,i)=>view.getFloat64(i*8,true));
+      }else{
+        logits=[];for await(const block of csvChunks(source)){io.check();logits.push(...block);if(logits.length>context.classes)throw Error('Too many logits');}
+      }
+      return io.compute(()=>{const prediction=argmax(logits,context.classes);return {case_id:record.case_id,logits,prediction,label,correct:prediction===label};});
+    },
+    async finishBatch(results,state,io){
+      const correct=results.filter(r=>r.correct).length;
+      const report=await io.write('predictions.jsonl',results.map(r=>JSON.stringify(r)+'\n').join(''));
+      return {report,total:results.length,correct,accuracy:correct/results.length};
+    },
+  };
+}
