@@ -26,15 +26,16 @@
 | 接口 | 用途 |
 | --- | --- |
 | `openBrowserModelTools()` | 创建模型工具，支持进度回调与超时设置。 |
-| `prepareSplit({source, ratio, workerStages?})` | 从 ONNX 和具名 CSV 切分模型；默认单 Worker，`workerStages:2` 在观察推理后重建，`'isolated'` 保留逐 checkpoint 隔离。`ratio: '0'` 不生成 prefix，suffix 保留完整原始 ONNX。 |
+| `prepareSplit({source, ratio, workerStages?})` | 从 ONNX 和具名张量（`.bin + manifest` 或旧 CSV）切分模型；默认单 Worker，`workerStages:2` 在观察推理后重建，`'isolated'` 保留逐 checkpoint 隔离。`ratio: '0'` 不生成 prefix，suffix 保留完整原始 ONNX。 |
 | `exportPrefix({split, outputDirectory?})` | 从已验证的 split 流式导出独立 prefix 图、必要权重和公共接口。 |
-| `runPrefix({prefix, inputDirectory, inputsManifest, executionProvider?, sessionMode?})` | 只读取独立 prefix 和数据方 CSV，复用有界会话或逐节点按需执行，生成边界 CSV、样本绑定。 |
+| `runPrefix({prefix, inputDirectory, inputsManifest, executionProvider?, sessionMode?, outputFormat?})` | 只读取独立 prefix 和数据方张量，默认生成原始二进制边界张量及样本绑定；`outputFormat:'csv'` 保留旧输出。 |
 | `compileHighLevel({split, deploymentMode, compileConfig?})` | 编译高层任务；也可用 `source` 替代 `split`。 |
 | `generateLowLevel({task})` | 生成 MegaAG、签名及密钥需求。 |
 | `openBrowserClient({clientDirectory, keyDirectory})` | 打开任务客户端；通过 `setup()` 生成密钥或 `restore()` 恢复。 |
 | `exportPublicContext()` / `importPublicContext({inputFile})` | 流式交接仅含参数和公钥的上下文；导入会清除私钥及解密能力。 |
 | `encrypt()` / `encryptBatch()` | 用模型方公钥加密输入文件或批次，包括参数加密模式。 |
-| `decryptBatch()` | 串行解密完整批次；校验输入批次和结果样本集合一致。 |
+| `decrypt()` / `decryptBatch()` | 默认解密为 float64 `.bin`；`outputFormat:'csv'` 显式输出 CSV。批次校验输入和结果样本集合一致。 |
+| `exportTensorCSV({inputFile,tensor,outputFile})` | 将已有原始张量有界转换为 CSV，供按需下载或外部工具使用。 |
 | `uploadProcessingScripts()` | 将可信操作方选择的预处理/后处理 JS 上传到所选静态资源目录，生成 SHA-256 manifest。 |
 | `provisionRunner({task, parameterDirectory})` | 逐密文加密参数，生成公开 Runner 包。 |
 | `decryptOutputs({task, outputFile, run?})` | 校验并解密原生返回的全部输出。 |
@@ -102,7 +103,7 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 
 默认输入是 `retina_degree8_02/task/client/demo_10/dataset` 的十份眼底、disk、lesion 图像及 `risk_factor_5.xlsx` 原始指标。`label.csv` 仅用于后处理结果指标，不进入模型推理。完整模型为 `model/epoch041.onnx`，切分比例固定 `'0.9'`。
 
-**原图/指标 → preprocess.js 批量 CSV → 独立 prefix 串行推理 → 公钥批量加密输入 → native GPU runtime_lazy 串行推理 → WASM 批量解密 → postprocess.js 指标。** 模型方独立完成 split、suffix high/low-level 编译、一次密钥生成和参数加密。除 native FHE 推理外，主链通过浏览器接口完成；模型工具运行于 Pyodide，prefix ONNX 默认尝试 ORT WebGPU 并可回退 WASM CPU，加解密为 Go WASM。隔离的 Python/ONNX oracle 仅用于开发验收数值比较。
+**原图/指标 → preprocess.js 批量 `.bin + manifest` → 独立 prefix 串行推理 → 二进制边界张量直接公钥加密 → native GPU runtime_lazy 串行推理 → WASM 批量解密为 `.bin + manifest` → postprocess.js 指标。** CSV 仅按需导出。模型方独立完成 split、suffix high/low-level 编译、一次密钥生成和参数加密。除 native FHE 推理外，主链通过浏览器接口完成；模型工具运行于 Pyodide，prefix ONNX 默认尝试 ORT WebGPU 并可回退 WASM CPU，加解密为 Go WASM。隔离的 Python/ONNX oracle 仅用于开发验收数值比较。
 
 | 角色/步骤 | API 或产物 |
 | --- | --- |
@@ -110,8 +111,8 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 | 模型方 split / 编译 | `prepareSplit({source, ratio:'0.9'})` 使用首样本确定接口并验证明文等价；`compileHighLevel()`、`generateLowLevel()` 只编译一次 suffix。 |
 | 模型方密钥 | 首次 `setup()` 生成一对密钥，后续 `restore()` 复用。密钥生成与 `provisionRunner()` 参数加密独立计时。 |
 | 模型方公开交接 | `exportPrefix({split})` 导出独立 prefix；`exportPublicContext()` 导出 `public_context.bin`，只含 CKKS 参数、公钥，没有评估密钥、私钥。 |
-| 数据方 prefix | `runPrefix({prefix, inputDirectory, inputsManifest})` 只接受独立 prefix，逐样本串行，满足预算时复用一个 ORT 会话，其他模型逐节点按需读取权重。 |
-| 数据方加密 | 仅持有公开任务 metadata 的客户端调用 `importPublicContext({inputFile})`，再 `encryptBatch({mode:'server',inputDirectories,run})`；输入、参数使用同一个模型方公钥。 |
+| 数据方 prefix | `runPrefix({prefix, inputDirectory, inputsManifest})` 只接受独立 prefix，逐样本读取 `.bin + manifest`，满足预算时复用一个 ORT 会话，其他模型逐节点按需读取权重。 |
+| 数据方加密 | 仅持有公开任务 metadata 的客户端调用 `importPublicContext({inputFile})`，再 `encryptBatch({mode:'server',run})` 直接消费 prefix 张量；输入、参数使用同一个模型方公钥。 |
 | native GPU | `evaluate_browser_task --mode server_provisioned_runner --gpu --task-dir ... --batch-manifest ... --output-dir ... --evaluation-directory ...`，复用 runner 串行处理批次，结果逐样本写目录。 |
 | 模型方解密及后处理 | 返回 `<case_id>.result.bin` ZIP；`decryptBatch({mode:'server',outputName,inputFile,inputBatch})` 验证完整样本集合后串行解密，`postprocess_batch()` 计算 accuracy、specificity、sensitivity、AUC。 |
 
@@ -122,20 +123,48 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 批量 `inputs.json` 使用：
 
 ```json
-{"samples":[{"case_id":"case-a","inputs":[{"name":"input_0","csv":"input_0/case-a.csv","shape":[1,5,512,512],"axes":["N","C","H","W"],"dtype":"float32"}]}]}
+{"schema":"latti-ai.raw-input-batch.v2","samples":[{"case_id":"case-a","inputs":[{"name":"input_0","file":"input_0/case-a.bin","format":"raw","shape":[1,5,512,512],"axes":["N","C","H","W"],"dtype":"float32","order":"C","byte_order":"little","bytes":5242880,"sha256":"文件的完整SHA-256"}]}]}
 ```
 
-`runPrefix()` 对每个样本校验名称、shape、axes、CSV 内容，依次写 `run/cases/<case_id>/sample_manifest.json` 和 crossing CSV，最后提交 `run_manifest.json`。新 schema `latti-ai.prefix-run.v2` 保存 split/prefix hash、全部 case ID 和逐样本 manifest hash；原单样本格式仍可读取。批量加密同时校验完整 case 集合和每份 crossing hash。批次是逐样本串行调度，ONNX batch 维仍为 `N=1`，不把十份图像合并成一个大张量。
+原始张量没有文件头、压缩或 NPY 封装：按 manifest 的 dtype、shape、C 连续顺序、小端字节序解释，字节数必须精确匹配。Retina 预处理默认 float32；`preprocess_batch({...,outputFormat:'csv'})` 可显式保留旧格式。原始输入 dtype 必须匹配 ONNX；加密接口支持 float32/float64，按有界块将 float32 转为 Go 编码器需要的 float64，不写数值暂存数据。
 
-prefix 输入在元数据与分配预算检查后由 NumPy 读取、解析一次，检查元素数量与 shape 匹配及数组有限值；不生成该路径没有使用的原始输入 CSV 哈希。
+`runPrefix()` 对每个样本校验名称、shape、axes、元素数量、有限值及声明的 SHA-256，依次写 `run/cases/<case_id>/sample_manifest.json` 和 crossing `.bin`，最后提交 `run_manifest.json`。schema `latti-ai.prefix-run.v2` 保存 split/prefix hash、全部 case ID 和逐样本 manifest hash；旧 CSV 和原单样本格式仍可读取。批量加密同时校验完整 case 集合和每份 crossing hash。批次逐样本串行调度，ONNX batch 维仍为 `N=1`，不把整个批次合并成一个大张量。
+
+prefix 输入在元数据与分配预算检查后由 NumPy 读取一次，检查元素数量与 shape 匹配及数组有限值；二进制输入如声明 SHA-256 则核对，旧 CSV 输入不另生成未使用的哈希。
 
 `prepareSplit()` 首次解析并检查输入后，将数组和绑定元数据保存到私有 checkpoint；标准 ONNX 路径后续重放时直接恢复数组，不再重复扫描、解析或哈希原 CSV。完成、失败或取消后随工作区清理。该缓存不属于公开交接产物，也不改变 CSV 输入接口。
 
 `workerStages` 控制 Worker 生命周期，不减少切分、完整模型观察、prefix/suffix 推理及等价性检查。默认 `1` 全程复用同一个 Worker；`2` 在完整模型观察完成后重建 Worker，其余步骤在第二个 Worker 内完成；`'isolated'` 在每个已有 checkpoint 重建（标准非零 split 通常六阶段）。合并阶段减少环境初始化，代价是同一 Worker 内的堆和运行时缓存保留更久。大图或内存紧张环境可显式选择 `'isolated'`。
 
-`encryptBatch()` 每批建立一次 prefix-run manifest 索引，逐样本继续校验 manifest、case ID、crossing 接口及 CSV 哈希。输入加密使用 1 MiB 输出块，在支持时使用 OPFS 同步写入，否则回退异步写入；每次仍只保留当前转换的块。同步输出块间累计运行超过 32 ms 后让出事件循环，以处理取消和关闭消息；单次密码原语仍需执行完毕，因此这不是取消响应时间上限。批次 `timings.transforms.cryptoDetail.io` 的 `yieldMs/yields` 记录调度开销。
+`encryptBatch({mode:'server',run:prefixRun})` 每批建立一次 prefix-run manifest 索引，逐样本继续校验 manifest、case ID、crossing 接口及文件哈希，直接消费已验证的二进制文件快照，无需交叉张量目录复制或 CSV 解析。旧 `inputDirectories` 入口仍支持 CSV。输入加密使用 1 MiB 输出块，在支持时使用 OPFS 同步写入，否则回退异步写入；每次仍只保留当前转换的块。同步输出块间累计运行超过 32 ms 后让出事件循环，以处理取消和关闭消息；单次密码原语仍需执行完毕，因此这不是取消响应时间上限。批次 `timings.transforms.cryptoDetail.io` 的 `yieldMs/yields` 记录调度开销。
 
-server 模式 `decryptBatch()` 直接读取传入的密文 ZIP 文件快照，不再将整个 ZIP 复制到临时目录；每次仅解包当前样本，解密后的 CSV 直接写入尚未提交的输出目录，完整批次成功后再提交 manifest。失败和取消仍清理未提交输出。
+批次现在对每个样本的 manifest 只读取、校验、解析一次，当前样本的全部输入复用这份已验证快照；文件内容和 SHA-256 仍逐输入检查。`timings.binding` 记录 `runIndexMs`、`sampleManifestMs`、`sourceBindingMs`、其中的 `crossingHashMs` 及 `totalMs`，另记录 `runManifestsRead/sampleManifestsRead`。`crossingHashMs` 是 `sourceBindingMs` 子项，不额外相加；旧 `transforms.bindingMs` 不再代表完整批次绑定成本。
+
+`encryptBatch({mode:'server',run,inputWorkers:1|2|4})` 支持有界公钥输入加密池，默认 `4`。2/4 模式复用参数加密 Worker 的运行时与公钥导入，Worker 仅获得任务公开配置、CKKS 参数、公钥及当前输入文件，不获得秘密或评估上下文；每个 Go 实例独立初始化密码随机源。协调 Worker 校验输入及样本绑定，计算 Worker 输出完整原生 Feature 密文到各自临时文件，协调 Worker 按原 case/feature 顺序写 ZIP。每个 lane 的下一项只在上一项已写完 ZIP 后启动，最多保留 workers 份在途或待写结果，不积累整批密文于内存。
+
+`timings.publicContextExportMs` 与 `pool.initializationMs` 记录每批额外初始化；`pool.workerBusyMs/completed/workerWasmPeakBytes/peakOutstanding` 记录各 lane 工作量和有界窗口。`encryptionZipPipelineMs` 包含并行加密、绑定与顺序 ZIP 写入；`transforms.cryptoMs` 在并行时是各任务累计工作时间，不能与批次墙钟直接相加或当作串行耗时。进度 `inputPool.wasmBytes` 是计算 Worker 已观察到的容量峰值之和，协调 Worker 容量另计，仍不等于进程 RSS。
+
+取消和错误先让各计算泵停止、关闭文件句柄，再终止 Worker 并删除未提交输出；完成全部 ZIP/JSONL 后才提交批次 manifest。输入加密没有持有全批次张量，仍保留 O(N) case/hash/ZIP 元数据。ZIP writer 保留已有异步写入方式。解密使用独立的模型方私钥池，不能复用公钥加密能力。
+
+独立输入加密验收可运行 `LATTI_INPUT_SOURCE=/tmp/已通过的retina验收目录 LATTI_INPUT_ROOT=/tmp/新的对照目录 PYTHON=/path/to/python CHROME_PATH=/path/to/chromium node tests/input-workers.mjs`。默认依次比较 1/2/4 Worker，每组独立浏览器、两次真实输入加密，第二轮输入送入 native GPU runtime_lazy 再解密并比较全部输出。该脚本只读复用 source 的参数包/密钥/预处理/prefix，组内不重新编译、生成密钥或 provision；完整原图链路使用主批次验收入口。对照目录必须为空，默认不是旧结果回放。
+
+`decryptBatch({...options,decryptWorkers:1|2|4})` 默认 `4`，同时支持 server 结果 ZIP 和本地密文目录，以及默认 bin/显式 CSV 输出。模型方只把本会话 setup/restore 已验证的私有 full-context 文件快照和公开任务配置交给本站独立 Worker；每个 Worker 每批核对大小、完整 SHA-256、profile 与密钥身份并恢复一次，不读取评估上下文，不生成/复制新的私钥文件。仅持公钥或已导入公钥而撤销私钥能力的会话不能借磁盘上残留的密钥取得解密能力。
+
+解密预先校验完整 case 集合，随后最多 `decryptWorkers` 个结果在途。每个结果只解包一次，Worker 直接写未提交的最终 bin/CSV，协调 Worker 按原顺序写 entries.jsonl，成功后统一提交 manifest；临时密文消费后删除。bin 的 shape/axes/字节数/最终 SHA-256 与串行模式一致。取消/close/错误先等待泵释放文件句柄，再终止所有 Worker 并清理未提交明文。`timings.pool.initializationMs` 包含每批 Worker 启动和私有上下文恢复，`decryptionPipelineMs` 包含解包、并行解密及有序记录；`transforms` 为各任务累计工作时间，不能视为并行墙钟。`progress.decryptPool.wasmBytes` 记录池内各 Worker 观测容量峰值之和。短批次可能因初始化变慢；可显式设 `decryptWorkers:1`。
+
+解密对照可运行 `LATTI_DECRYPT_SOURCE=/tmp/已通过的retina原生验收目录 LATTI_DECRYPT_ROOT=/tmp/新的解密对照目录 PYTHON=/path/to/python CHROME_PATH=/path/to/chromium node tests/decrypt-workers.mjs`。固定 source 中真实 native 结果密文，每组独立浏览器，依次测试 1/2/4 Worker、各两轮，并用独立完整 ONNX oracle 检查全部结果；四 Worker 组省略该选项以验证 API 默认值。该入口只比较 WASM 解密，不重复 native 推理或生成密钥。
+
+server 模式 `decryptBatch()` 直接读取传入的密文 ZIP 文件快照，每次仅解包当前样本，解密后原始 float64 流直接写入尚未提交的 `<case_id>.bin`，解码器按 packing 对最终文件做稀疏回写，关闭文件后以 Go 有界读取计算完整 SHA-256（`plaintextHashMs`），不复制明文文件。`entries.jsonl` 每项记录 `path/case_id/format/dtype/shape/axes/order/byte_order/bytes/sha256`，完整批次成功后提交 `format:'raw'` 的 manifest。shape 优先使用任务逻辑布局；无法从 packing 还原时记录一维向量，未知维度使用 `D0` 等轴名，元素顺序保持解码器顺序。失败和取消清理未提交输出。`decrypt()` 在返回引用的 `tensor` 字段提供同样元数据；`decryptOutputs()` 保留原有全部输出 CSV 兼容协议。
+
+```js
+const inputBatch = await provider.encryptBatch({mode:'server', run:prefixRun});
+const results = await owner.decryptBatch({mode:'server', outputName, inputFile:resultZIP, inputBatch});
+// 只在用户请求下载时转换一个结果；主链与后处理直接读二进制。
+const record = JSON.parse((await (await (await results.directory.getFileHandle('entries.jsonl')).getFile()).text()).split('\n')[0]);
+await exportTensorCSV({inputFile:await results.directory.getFileHandle(record.path), tensor:record, outputFile:csvHandle});
+```
+
+切分及编译的内部边界验证文件暂保留 CSV，以兼容既有编译器；它们不再是批量 prefix→加密→解密之间的数据交换格式。旧交付包的固定密文与 crossing 哈希绑定旧格式，应继续使用该包附带的 runtime；生成二进制流程交付包时须使用同格式的新验收产物。
 
 `public_context.bin` 与 `eval_context.bin` 用途不同：前者只用于数据方加密；后者含评估密钥，由 native Runner 使用。公钥导入拒绝 full/eval 包、错误参数、截断和尾随数据，并清除当前客户端原有私钥/解密器。只导入公钥的客户端不能解密；参数编码加密仅需公钥。`provisionRunner()` 的部署引用仍由持有模型方密钥 manifest 的会话组装。生产私钥只保留在模型方。
 
@@ -145,9 +174,9 @@ server 模式 `decryptBatch()` 直接读取传入的密文 ZIP 文件快照，�
 
 复用会话默认 `executionProvider:'auto'`，优先 WebGPU，支持独显或核显；没有适配器、初始化失败或执行失败时回退 WASM CPU，执行失败会在 CPU 重试当前样本。`executionProvider:'wasm'` 可固定 CPU；`'webgpu'` 也保留自动回退。float64 和逐节点路径使用 CPU。WebGPU 的算子仍可由 WASM provider 执行，不能将所选后端理解为全部算子都在 GPU。产物 `prefixExecution` 记录实际后端、回退原因、适配器、会话创建次数和计时。
 
-产物 `prefixTimings` 记录环境初始化、工作区挂载、prefix 导入、输入预检、Python 批次、会话释放和最终导出的耗时。初始化细分为 Pyodide、Python 依赖、源码和模块导入；`python` 细分当前样本的输入复制、CSV 加载（`inputDetails.csvParseMs/arrayCheckMs/inputHashMs` 区分解析、数组检查与输入哈希，prefix 的输入哈希为零）、ORT 文件桥接、输出生成和落盘。`ortModelReadMs`、`ortSessionOpenMs` 等是桥接内的细项。父项包含子项，不能将所有字段直接相加。`workerBeforeCommitMs` 截止最终产物 manifest 写入之前，API 墙钟还包含 Worker 启动、manifest 提交和结束清理。计时仅累加标量，不增加文件扫描或保留样本数据。
+产物 `prefixTimings` 记录环境初始化、工作区挂载、prefix 导入、输入预检、Python 批次、会话释放和最终导出的耗时。初始化细分为 Pyodide、Python 依赖、源码和模块导入；`python` 细分当前样本的输入复制、加载、ORT 文件桥接、输出生成和落盘。`inputDetails.binaryLoadMs` 为二进制读取及声明哈希核对，`csvParseMs` 为旧 CSV 解析，`arrayCheckMs` 为数组检查，`inputHashMs` 为另外生成输入绑定哈希（prefix 为零）。`ortModelReadMs`、`ortSessionOpenMs` 等是桥接内的细项。父项包含子项，不能将所有字段直接相加。`workerBeforeCommitMs` 截止最终产物 manifest 写入之前，API 墙钟还包含 Worker 启动、manifest 提交和结束清理。
 
-输入 CSV 每次只导入当前样本；完成的 crossing CSV 和样本 manifest 立即按块写入最终 OPFS 目录，再删除工作区文件并归还槽位，批次 manifest 最后提交。`runtimeMetrics.workspacePeakFiles` 记录槽位峰值。批次记录、哈希索引和输入 manifest 仍随样本数增长，批量没有固定十样本限制，但受已有 manifest 大小、磁盘和元数据内存预算约束。
+输入张量每次只导入当前样本；完成的 crossing 张量和样本 manifest 立即按块写入最终 OPFS 目录，再删除工作区文件并归还槽位，批次 manifest 最后提交。`runtimeMetrics.workspacePeakFiles` 记录槽位峰值。批次记录、哈希索引和输入 manifest 仍随样本数增长，批量没有固定十样本限制，但受已有 manifest 大小、磁盘和元数据内存预算约束。
 
 native Runner 可用 `--go-memory-limit-mib 16384` 设置 Go GC 软目标，也可在进程启动前设置 `GOMEMLIMIT`；不指定 CLI 时继承 Go 的默认值或环境配置。此目标只约束 Go 管理的内存，不是进程 RSS、C++ 内存或显存上限，不会在每个样本后强制 GC。日志及结果 `batch_manifest.json` 的 `go_memory_before/after` 记录 HeapAlloc、HeapInuse、HeapReleased、GC 次数和软目标，供批次内存分析。
 
@@ -184,7 +213,7 @@ CNN 使用 multiplexed 布局，支持已适配的 dense、Conv2D（含 depthwis
 | `WASM-0.2.0.zip` | 独立完整 WASM/JS 运行时包。 |
 | `retina/model/epoch041.onnx` | 原始完整 ONNX。 |
 | `retina/dataset/` | 十份原图、disk/lesion、原始 XLSX 和 labels。 |
-| `retina/prepared/` | 已验收的十样本 CSV 与输入 manifest，供诊断；默认仍重新预处理原图。 |
+| `retina/prepared/` | 已验收的十样本张量与输入 manifest，供诊断；格式以对应交付包 manifest 为准，默认仍重新预处理原图。 |
 | `processing/preprocess.js`、`postprocess.js` | 独立预处理和后处理脚本。 |
 | `fixture/output.zip` | 真实 native GPU runtime_lazy 批量结果密文。 |
 | `fixture/public_context.bin` | 数据方使用的仅公钥上下文。 |
@@ -246,3 +275,44 @@ python3 package_retina_split_delivery.py --wasm /tmp/wasm-package/WASM-0.2.0.zip
 ```
 
 运行时使用 Pyodide 0.27.7、ORT Web 1.23.2、Lattigo v6，资源/hash 见 `model-resources.lock.json` 和 `dist/manifest.json`。验收报告另存 `latti-ai-reports/`，工作区仅保留实现、规范及测试代码。详细规则见 `docs/spec/wasm_onnx_split_compile_design.md`。
+
+## 通用批量预处理和后处理
+
+两类脚本都可通过 `runProcessingBatch()` 执行。任务脚本负责图像/文本处理、张量布局和指标算法；公共执行层负责计时、读写、批次初始化、有界 Worker 调度、取消和清理。接口和 Worker 名称不绑定模型。
+
+```js
+import {runProcessingBatch} from './dist/index.js';
+const controller = new AbortController();
+const prepared = await runProcessingBatch({
+  moduleURL: new URL('./dist/tasks/retina/raw-preprocess.js', location.href).href,
+  options: {inputDirectory: rawDirectory},
+  outputDirectory: preparedParent,
+  workers: 4, signal: controller.signal, onProgress: console.log,
+});
+// prepared.directory 才是本批产物目录；inputs.json 中的路径相对此目录。
+const statistics = await runProcessingBatch({
+  moduleURL: new URL('./dist/tasks/retina/raw-postprocess.js', location.href).href,
+  options: {inputDirectory: decrypted.directory, labelFile},
+  outputDirectory: reportsParent,
+  workers: 4, signal: controller.signal,
+});
+// controller.abort() 取消当前预处理或后处理批次。
+```
+
+支持 `workers:1|2|4`，默认 4。`delivery/batch-workflow.mjs` 对声明新生命周期的上传脚本自动使用执行层，分别接受 `preprocessWorkers`、`postprocessWorkers`（均默认 4）和仅作用于这两阶段的 `processingSignal`；阶段细分通过 `preprocess-timings`、`postprocess-timings` artifact 返回。未声明生命周期的旧脚本继续走原 `preprocess_batch()` / `postprocess_batch()`，不会自动获得并行和取消能力。
+
+可信任务模块导出 `processing` 对象，完整类型见 `ProcessingModule`：
+
+1. `prepareBatch(options, io)` 在页面每批执行一次，校验样本集合，返回 `{jobs, context, state}`。DOM/XLSX、标签和 manifest 索引在这里准备；`state` 只留在协调端，`context` 应保持小且可结构化克隆。
+2. `initialize(context, io)` 可选，每个 Worker 每批只执行一次，复用该 Worker 内的模型/session/缓存。所有 Worker 使用相同 `context` 初始化，逐样本只传文件句柄和所需描述，不克隆整批数据或全量标签表。
+3. `processSample(job, context, io)` 处理一个样本，通过 `io.write()` 落盘，仅返回小型描述/统计值。`io.file/read/compute/hash/write` 提供公共读写及分类计时；长异步循环应调用 `io.check()`。Worker 无 DOM；需要 DOM 的准备工作放在 `prepareBatch`。
+4. `dispose(context, io)` 可选，在成功、错误和取消时释放 Worker 的 session 等资源。初始化中途失败时，由初始化函数释放其尚未返回的资源。
+5. `finishBatch(samples, state, io)` 在 Worker 资源释放后按输入顺序汇总一次，成功后才返回最终产物。Retina 汇总 AUC/混淆矩阵；CIFAR10 汇总分类结果。
+
+每批创建独立 `processing-<uuid>/` 子目录，避免覆盖已有文件，也不使用加解密的临时任务目录。写入最多 1 MiB 一块，Worker 内 OPFS 使用同步访问句柄，普通用户目录回退异步 writer；每个文件关闭/flush 后继续。不同 Worker 写不同文件；主线程最终写 manifest/报告。取消或错误时停止派发、请求释放资源、终止 Worker、删除整批未完成目录；清理失败会附在原始错误上。单请求 120 秒超时，停止清理最多等待 5 秒，超时后强制终止 Worker。同步 CPU 运算不能立即收到取消消息，取消在它让出执行权后生效。
+
+`timings` 区分 `prepareMs`、`initializationMs`（含 Worker 启动/导入）、`samplesMs`、`cleanupMs`、`finalizeMs` 和完整 `totalMs`。`work`/`lanes`/`coordinator` 的 `readMs/computeMs/hashMs/writeMs/closeMs` 是累计本地工作时间；多 Worker 可重叠，不能当作墙钟相加。`readBytes` 统计经 `io.read()` 显式读入的字节；`createImageBitmap(File)` 的浏览器内部解码读取包含在图像计算时间内。创建/查找文件、调度和 IPC 等未独立归类开销保留在阶段墙钟中。
+
+图像、张量和解码缓冲同时在途数量受 Worker 数限制，输出先落盘再返回小型结果；样本列表、manifest、标签及最终统计仍随样本数增长。Retina 精确 AUC 需要 O(N) 分数和排序，不能宣称整批常量内存。任务脚本不要把整图/大张量作为返回结果，也不要在 `context` 中保留所有样本。预处理和后处理默认均为 4 Worker；小图、轻量后处理或内存受限场景可按任务显式降至 1 或 2。
+
+`CHROME_PATH=/path/to/chromium node tests/processing-browser.mjs` 检查有界并发、初始化复用、取消/错误清理及重试；`node tests/processing-tasks.mjs` 对 Retina/CIFAR10 的预处理、后处理分别实测 1/2/4 Worker。后者的外部原始数据、已验收张量/解密结果路径可通过脚本中 `LATTI_*` 环境变量指定，产物默认 `/tmp/latti-general-processing-20261201/`。内存为 Chromium 进程 RSS/JS 堆采样，短阶段可能漏掉瞬时峰值；它不等于 WASM 线性内存或池内显存。

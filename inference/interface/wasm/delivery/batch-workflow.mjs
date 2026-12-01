@@ -22,11 +22,13 @@ const writeJSON=async(directory,name,value)=>{
  * must be supplied by the application's trusted operator.
  */
 export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDirectory,labelFile,
-  preprocessingURL,postprocessingURL,compileConfig,keyDirectory,keyProfile,generateKeys=false,
+  preprocessingURL,postprocessingURL,compileConfig,keyDirectory,keyProfile,generateKeys=false,inputWorkers=4,decryptWorkers=4,preprocessWorkers=4,postprocessWorkers=4,processingSignal,
   runtimeURL=new URL('./runtime/index.js',import.meta.url).href,
   onProgress=()=>{},onStage=async()=>{},onArtifact=async()=>{},runNative}) {
-  const {openBrowserModelTools,openBrowserClient}=await import(runtimeURL);
-  const {preprocess_batch}=await import(preprocessingURL),{postprocess_batch}=await import(postprocessingURL);
+  const {openBrowserModelTools,openBrowserClient,runProcessingBatch}=await import(runtimeURL);
+  const preprocessingModule=await import(preprocessingURL),postprocessingModule=await import(postprocessingURL);
+  const processBatch=(moduleURL,module,legacy,options,workers)=>module.processing?
+    runProcessingBatch({moduleURL,options,outputDirectory:options.outputDirectory,workers,signal:processingSignal,onProgress}):module[legacy](options);
   const root=await(await navigator.storage.getDirectory()).getDirectoryHandle('batch-'+crypto.randomUUID(),{create:true});
   const stages=[];
   const stage=async(name,action)=>{
@@ -36,8 +38,10 @@ export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDir
   };
   const models=await openBrowserModelTools({onProgress});let owner,provider;
   try {
-    const prepared=await root.getDirectoryHandle('prepared',{create:true});
-    const preprocessing=await stage('preprocess',()=>preprocess_batch({inputDirectory:rawDirectory,outputDirectory:prepared}));
+    const preparedRoot=await root.getDirectoryHandle('prepared',{create:true});
+    const preprocessing=await stage('preprocess',()=>processBatch(preprocessingURL,preprocessingModule,'preprocess_batch',{inputDirectory:rawDirectory,outputDirectory:preparedRoot},preprocessWorkers));
+    const prepared=preprocessing.directory||preparedRoot;
+    if(preprocessing.timings)await onArtifact('preprocess-timings',{timings:preprocessing.timings});
     const batch=await readJSON(preprocessing.inputsManifest);
     if(!batch.samples?.length)throw new Error('No raw samples');
     await onArtifact('prepared',{directory:prepared,manifest:preprocessing.inputsManifest});
@@ -45,7 +49,7 @@ export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDir
     await copy(await fileAt(modelDirectory,modelPath),await fileAt(source,modelPath,true));
     // The model's first sample selects shapes and split boundaries. All samples
     // subsequently run through the exported prefix with their own bindings.
-    for(const entry of batch.samples[0].inputs)await copy(await fileAt(prepared,entry.csv),await fileAt(source,entry.csv,true));
+    for(const entry of batch.samples[0].inputs){const name=entry.file||entry.csv;await copy(await fileAt(prepared,name),await fileAt(source,name,true));}
     const inputsManifest=await writeJSON(source,'inputs.json',{inputs:batch.samples[0].inputs});
     const split=await stage('onnx-split',()=>models.prepareSplit({source:{directory:source,modelPath,inputsManifest},ratio:'0.9'}));
     const prefix=await stage('export-prefix',()=>models.exportPrefix({split}));
@@ -68,13 +72,11 @@ export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDir
     const prefixRun=await stage('prefix-batch',()=>models.runPrefix({prefix,inputDirectory:prepared,inputsManifest:new File([JSON.stringify(prefixInputs)],'inputs.json')}));
     await onArtifact('prefix-run',prefixRun);
     const runMeta=await readJSON(prefixRun.manifest),binding=await readJSON(await fileAt(prefixRun.directory,runMeta.entry));
-    const runBase=runMeta.entry.slice(0,runMeta.entry.lastIndexOf('/')+1),inputDirectories={},crossings=[];
+    const runBase=runMeta.entry.slice(0,runMeta.entry.lastIndexOf('/')+1),crossings=[];
     for(const record of binding.samples) {
-      const path=runBase+record.manifest,sample=await readJSON(await fileAt(prefixRun.directory,path)),base=path.slice(0,path.lastIndexOf('/')+1);
+      const path=runBase+record.manifest,sample=await readJSON(await fileAt(prefixRun.directory,path));
       const hashes={};
       for(const input of sample.inputs) {
-        inputDirectories[input.feature_id]??=await root.getDirectoryHandle('crossing-'+input.feature_id,{create:true});
-        await copy(await fileAt(prefixRun.directory,base+input.csv),await inputDirectories[input.feature_id].getFileHandle(record.case_id+'.csv',{create:true}));
         hashes[input.feature_id]=input.sha256;
       }
       crossings.push({case_id:record.case_id,sha256:hashes});
@@ -83,7 +85,8 @@ export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDir
     provider=await openBrowserClient({clientDirectory:dataTask,keyDirectory:providerKeys,profile:keyProfile,onProgress});
     const imported=await stage('import-public-context',()=>provider.importPublicContext({inputFile:publicContext.file}));
     if(imported.keyIdentity!==keys.keyIdentity)throw new Error('Provider public key identity differs');
-    const inputBatch=await stage('encrypt-input-batch',()=>provider.encryptBatch({mode:'server',inputDirectories,run:prefixRun}));
+    const inputBatch=await stage('encrypt-input-batch',()=>provider.encryptBatch({mode:'server',run:prefixRun,inputWorkers}));
+    await onArtifact('input-timings',{timings:inputBatch.timings});
     await onArtifact('input-batch',inputBatch);
     await provider.close();provider=undefined;
     if(typeof runNative!=='function')throw new Error('A native GPU runner or bound replay ciphertext archive is required');
@@ -91,10 +94,12 @@ export async function runParameterBatchWorkflow({modelDirectory,modelPath,rawDir
     const config=await readJSON(await provisioner.getFileHandle('task_config.json'));
     const outputNames=Object.keys(config.task_output_param);
     if(outputNames.length!==1)throw new Error('Batch archive requires one selected output feature');
-    const results=await stage('decrypt-batch',()=>owner.decryptBatch({mode:'server',outputName:outputNames[0],inputFile:resultArchive,inputBatch}));
+    const results=await stage('decrypt-batch',()=>owner.decryptBatch({mode:'server',outputName:outputNames[0],inputFile:resultArchive,inputBatch,decryptWorkers}));
+    await onArtifact('decrypt-timings',{timings:results.timings});
     await onArtifact('results',results);
     const post=await root.getDirectoryHandle('postprocessed',{create:true});
-    const statistics=await stage('postprocess',()=>postprocess_batch({inputDirectory:results.directory,labelFile,outputDirectory:post}));
+    const statistics=await stage('postprocess',()=>processBatch(postprocessingURL,postprocessingModule,'postprocess_batch',{inputDirectory:results.directory,labelFile,outputDirectory:post},postprocessWorkers));
+    if(statistics.timings)await onArtifact('postprocess-timings',{timings:statistics.timings});
     return {root,split,prefix,task,bundle,prefixRun,inputBatch,results,keys,publicContext,crossings,statistics,stages,count:batch.samples.length};
   }finally{await provider?.close();await owner?.close();await models.close();}
 }

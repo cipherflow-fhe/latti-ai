@@ -29,11 +29,13 @@ export async function verifyDelivery(deliveryDirectory,{runtimeURL,onProgress=()
     }});
   const reference=await readJSON(await fileAt(deliveryDirectory,'fixture/reference.json'));
   const cases=Object.keys(reference).sort(),actual=[];
-  for await(const entry of result.results.directory.values())if(entry.kind==='file'&&entry.name.endsWith('.csv'))actual.push(entry.name.slice(0,-4));
+  for await(const entry of result.results.directory.values())if(entry.kind==='file'&&entry.name.endsWith('.bin'))actual.push(entry.name.slice(0,-4));
   if(canonical(cases)!==canonical(actual.sort())||cases.length!==manifest.count)throw new Error('Decrypted sample coverage differs');
   let maxAbsError=0;const samples=[];
   for(const id of cases) {
-    const values=(await(await(await result.results.directory.getFileHandle(id+'.csv')).getFile()).text()).trim().split(/[\s,]+/).map(Number);
+    const bytes=await(await(await result.results.directory.getFileHandle(id+'.bin')).getFile()).arrayBuffer(),view=new DataView(bytes);
+    if(bytes.byteLength%8)throw new Error('Invalid result tensor size');
+    const values=Array.from({length:bytes.byteLength/8},(_,i)=>view.getFloat64(i*8,true));
     if(values.length!==reference[id].length||values.some(x=>!Number.isFinite(x)))throw new Error('Output count/finite check failed: '+id);
     const error=Math.max(...values.map((value,i)=>Math.abs(value-reference[id][i])));maxAbsError=Math.max(maxAbsError,error);
     samples.push({caseId:id,maxAbsError:error});

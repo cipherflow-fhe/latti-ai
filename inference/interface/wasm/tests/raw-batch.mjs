@@ -92,6 +92,7 @@ try {
       runtimeURL:new URL('/dist/index.js',location.href).href,compileConfig:config,keyDirectory,generateKeys:true,
       onStage:batchStage,onProgress:()=>{},
       onArtifact:async(name,artifact)=>{
+        if(['input-timings','decrypt-timings','preprocess-timings','postprocess-timings'].includes(name)){await batchMetric(name,artifact.timings);return;}
         if(name==='task')benchmarkTask=artifact;
         if(name==='keys'){
           await batchMetric('setup-timings',artifact.keys.timings);
