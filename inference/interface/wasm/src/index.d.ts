@@ -11,6 +11,8 @@ export interface Progress {
   entry?: string;
   completedEntries?: number;
   final: boolean;
+  inputPool?: {worker: number; wasmBytes: number};
+  decryptPool?: {worker: number; wasmBytes: number};
 }
 export interface ArtifactRef {
   artifactId: string;
@@ -20,6 +22,18 @@ export interface ArtifactRef {
   profileId: string;
   manifest?: FileSystemFileHandle;
   sha256?: string;
+  tensor?: RawTensor;
+}
+export interface RawTensor {
+  file?: string;
+  format: 'raw';
+  dtype: 'float32' | 'float64';
+  shape: number[];
+  axes: string[];
+  order: 'C';
+  byte_order: 'little';
+  bytes: number | string;
+  sha256?: string;
 }
 export interface BatchResult {
   directory: FileSystemDirectoryHandle;
@@ -28,13 +42,22 @@ export interface BatchResult {
   archive?: ArtifactRef;
   timings: {
     totalMs: number;
+    inputWorkers?: number;
+    decryptWorkers?: number;
+    publicContextExportMs?: number;
+    encryptionZipPipelineMs?: number;
+    decryptionPipelineMs?: number;
+    binding?: {runManifestsRead: number; sampleManifestsRead: number; runIndexMs: number; sampleManifestMs: number; crossingHashMs: number; sourceBindingMs: number; totalMs: number};
+    pool?: {workers: number; initializationMs: number; peakOutstanding: number; completed: number[]; workerBusyMs: number[]; workerWasmPeakBytes: number[]};
     completedEntries: number;
     transforms: {
       bindingMs?: number;
       csvStageMs?: number;
+      binaryPrepareMs?: number;
       ciphertextStageMs?: number;
       cryptoMs?: number;
       numericToCSVMs?: number;
+      plaintextHashMs?: number;
       totalMs?: number;
       cryptoDetail?: {
         hashMs: number;
@@ -67,7 +90,7 @@ export interface BrowserModelTools {
   /** Export only the independent prefix graph, required weights and public interfaces. */
   exportPrefix(options: {split: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
   /** Execute an independent prefix, reading only each node's required weights. */
-  runPrefix(options: {prefix: ArtifactDirectory; inputDirectory: FileSystemDirectoryHandle; inputsManifest: FileSource; outputDirectory?: FileSystemDirectoryHandle; executionProvider?: 'auto' | 'webgpu' | 'wasm'; sessionMode?: 'auto' | 'nodes'}): Promise<ArtifactDirectory>;
+  runPrefix(options: {prefix: ArtifactDirectory; inputDirectory: FileSystemDirectoryHandle; inputsManifest: FileSource; outputDirectory?: FileSystemDirectoryHandle; executionProvider?: 'auto' | 'webgpu' | 'wasm'; sessionMode?: 'auto' | 'nodes'; outputFormat?: 'bin' | 'csv'}): Promise<ArtifactDirectory>;
   compileHighLevel(options: ({source: ModelSources; split?: never} | {split: ArtifactDirectory; source?: never}) & {
     deploymentMode: DeploymentMode; compileConfig?: FileSource; outputDirectory?: FileSystemDirectoryHandle;
     /** Record Python allocation peaks per high-level compilation step. */
@@ -84,8 +107,9 @@ export function openBrowserModelTools(options?: {
 export interface EncryptOptions {
   inputName: string;
   inputFile: FileSource;
+  inputTensor?: RawTensor;
   outputDirectory?: FileSystemDirectoryHandle;
-  /** Bind new crossing CSVs to a runPrefix result for an existing split task. */
+  /** Bind a crossing tensor or legacy CSV to a runPrefix result for an existing split task. */
   run?: ArtifactDirectory;
   caseId?: string;
 }
@@ -93,6 +117,8 @@ export interface DecryptOptions {
   outputName: string;
   ciphertextFile: FileSource;
   outputDirectory?: FileSystemDirectoryHandle;
+  /** Raw float64 tensor by default; CSV remains an explicit interchange option. */
+  outputFormat?: 'bin' | 'csv';
 }
 export interface StreamingOptions {
   /** Default 1 MiB; 64 KiB is retained for performance comparisons. */
@@ -169,9 +195,9 @@ export interface BrowserClient {
         pool?: {workers: number; initializationMs: number; materializationMs: number; workerBusyMs: number[]; completed: number[]; crypto: Record<string, number>; peakOutstanding: number}}};
   }>;
   encryptBatch(options: {inputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;
-  encryptBatch(options: {mode: 'server'; inputDirectories: Record<string, FileSystemDirectoryHandle>; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle; forceZip64?: boolean}): Promise<BatchResult>;
-  decryptBatch(options: {outputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;
-  decryptBatch(options: {mode: 'server'; outputName: string; inputFile: FileSource; inputBatch: BatchResult; outputDirectory?: FileSystemDirectoryHandle}): Promise<BatchResult>;
+  encryptBatch(options: {mode: 'server'; inputDirectories?: Record<string, FileSystemDirectoryHandle>; run?: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle; forceZip64?: boolean; /** Independent public-key Workers; defaults to 4. */ inputWorkers?: 1 | 2 | 4}): Promise<BatchResult>;
+  decryptBatch(options: {outputName: string; inputDirectory: FileSystemDirectoryHandle; outputDirectory?: FileSystemDirectoryHandle; outputFormat?: 'bin' | 'csv'; /** Model-side private-key Workers; defaults to 4. */ decryptWorkers?: 1 | 2 | 4}): Promise<BatchResult>;
+  decryptBatch(options: {mode: 'server'; outputName: string; inputFile: FileSource; inputBatch: BatchResult; outputDirectory?: FileSystemDirectoryHandle; outputFormat?: 'bin' | 'csv'; /** Model-side private-key Workers; defaults to 4. */ decryptWorkers?: 1 | 2 | 4}): Promise<BatchResult>;
   /** Omit requestId to cancel the currently active operation. */
   cancel(requestId?: number): Promise<{accepted: boolean}>;
   close(): Promise<void>;
@@ -190,3 +216,4 @@ export function uploadProcessingScripts(options: {
   preprocessFile: FileSource;
   postprocessFile: FileSource;
 }): Promise<ArtifactDirectory>;
+export function exportTensorCSV(options: {inputFile: FileSource; tensor: RawTensor; outputFile: FileSystemFileHandle; check?: () => void}): Promise<void>;

@@ -78,22 +78,14 @@ try{
    await stage('provision-parameters');const bundle=await client.provisionRunner({task,parameterDirectory:parameters,parameterWorkers});await metric('provision-timings',bundle.timings);
    await stage('export-runner');
    await publish('bundle',await exportTree(bundle.directory));for await(const item of bundle.directory.values())await bundle.directory.removeEntry(item.name,{recursive:item.kind==='directory'});
-   // Import an already accepted prefix run and its crossing CSVs. The new PK
+   // Import an already accepted prefix run and its crossing tensors. The new PK
    // encrypts them again; prior input ciphertexts are never reused.
    const runMeta=await(await fetch('/accepted/prefix-run/artifact-manifest.json')).json();
    const runDirectory=await root.getDirectoryHandle('prefix-run',{create:true});
    for(const name of Object.keys(runMeta.files))await download(runDirectory,name,'/accepted/prefix-run/'+name);
    const prefixRun={directory:runDirectory,manifest:await put(runDirectory,'artifact-manifest.json',JSON.stringify(runMeta))};
    const binding=await readJSON(await at(runDirectory,runMeta.entry));
-   const base=runMeta.entry.slice(0,runMeta.entry.lastIndexOf('/')+1),inputDirectories={};
-   for(const sample of binding.samples){
-    const name=base+sample.manifest,spec=await readJSON(await at(runDirectory,name)),dir=name.slice(0,name.lastIndexOf('/')+1);
-    for(const input of spec.inputs){
-     inputDirectories[input.feature_id]??=await root.getDirectoryHandle('crossing-'+input.feature_id,{create:true});
-     const csv=await(await(await at(runDirectory,dir+input.csv)).getFile()).arrayBuffer();await put(inputDirectories[input.feature_id],sample.case_id+'.csv',csv);
-    }
-   }
-   await stage('encrypt-input-batch');const inputBatch=await client.encryptBatch({mode:'server',inputDirectories,run:prefixRun});
+   await stage('encrypt-input-batch');const inputBatch=await client.encryptBatch({mode:'server',run:prefixRun});
    await publishInput(await transfer(inputBatch.archive.file),await readJSON(inputBatch.manifest));
    await stage('native-runner');await native();const output=await download(root,'output.zip','/artifact/output.zip');
    const config=await readJSON(await parameters.getFileHandle('task_config.json')),names=Object.keys(config.task_output_param);if(names.length!==1)throw new Error('One output required');

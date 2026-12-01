@@ -62,7 +62,8 @@ def validate_inputs(source_directory, inputs_manifest, *, scan_csv=True):
     if manifest.get('model_kind', 'standard') not in ('standard', 'bert', 'vit'):
         raise ValueError('Unknown ONNX execution semantics')
     for entry in manifest['inputs']:
-        relative_path(source_directory, entry['csv'])
+        name = entry['file'] if entry.get('format') == 'raw' else entry['csv']
+        relative_path(source_directory, name)
         shape, axes = entry.get('shape'), entry.get('axes')
         if not isinstance(shape, list) or not shape or any(type(n) is not int or n <= 0 for n in shape):
             raise ValueError('Browser inputs require a complete positive shape')
@@ -72,7 +73,7 @@ def validate_inputs(source_directory, inputs_manifest, *, scan_csv=True):
             raise ValueError('Browser inputs require complete, unambiguous axes')
         if any(not isinstance(axis, str) or not axis for axis in axes):
             raise ValueError('Browser inputs require named axes')
-        if scan_csv:
+        if scan_csv and entry.get('format') != 'raw':
             from onnx_split_contract import validate_csv
 
             validate_csv(relative_path(source_directory, entry['csv']), entry.get('dtype', 'float64'), math.prod(shape))
@@ -247,7 +248,14 @@ def export_prefix(split_manifest, output_directory):
 
 
 async def run_exported_prefix(
-    prefix_manifest, inputs_directory, inputs_manifest, output_directory, ort_run, sample_io=None, session_mode='nodes'
+    prefix_manifest,
+    inputs_directory,
+    inputs_manifest,
+    output_directory,
+    ort_run,
+    sample_io=None,
+    session_mode='nodes',
+    output_format='csv',
 ):
     """Run an independent prefix for one or more samples, serially.
 
@@ -259,6 +267,26 @@ async def run_exported_prefix(
     from prepare_split_onnx import write_tensor
     import shutil
     import time
+
+    if output_format not in ('bin', 'csv'):
+        raise ValueError('Unknown prefix output format')
+
+    def persist_tensor(directory, name, array):
+        if output_format == 'csv':
+            return write_tensor(directory, name, array)
+        path = directory / (name + '.bin')
+        np.ascontiguousarray(array, dtype=array.dtype.newbyteorder('<')).tofile(path)
+        return dict(
+            file=path.name,
+            format='raw',
+            byte_order='little',
+            order='C',
+            dtype=str(array.dtype),
+            shape=list(array.shape),
+            bytes=path.stat().st_size,
+            element_count=array.size,
+            sha256=file_hash(path),
+        )
 
     pipeline_started = time.perf_counter()
     timings = dict(
@@ -346,7 +374,9 @@ async def run_exported_prefix(
             declared = expected[entry['name']]
             if entry.get('shape') != declared['shape'] or entry.get('axes') != declared['axes']:
                 raise ValueError('Prefix input shape/axes differ')
-            relative_path(inputs_directory, entry['csv'])
+            if entry.get('dtype', declared['dtype']) != declared['dtype']:
+                raise ValueError('Prefix input dtype differs')
+            relative_path(inputs_directory, entry['file'] if entry.get('format') == 'raw' else entry['csv'])
         if sample_io is not None:
             stage_started = time.perf_counter()
             await sample_io('load', json.dumps(entries))
@@ -422,14 +452,14 @@ async def run_exported_prefix(
             array = values[entry['name']]
             if list(array.shape) != entry['shape'] or str(array.dtype) != entry['dtype']:
                 raise ValueError('Prefix crossing shape/dtype differs')
-            crossings.append({**entry, **write_tensor(case_directory, f'input_{index:03d}', array)})
+            crossings.append({**entry, **persist_tensor(case_directory, f'input_{index:03d}', array)})
         routes = copy.deepcopy(spec['output_routes'])
         for index, route in enumerate(routes):
             if route['route'] != 'suffix':
                 array = values[route['name']]
                 if list(array.shape) != route['shape'] or str(array.dtype) != route['dtype']:
                     raise ValueError('Prefix output route shape/dtype differs')
-                route['plaintext'] = write_tensor(case_directory, f'output_{index:03d}', array)
+                route['plaintext'] = persist_tensor(case_directory, f'output_{index:03d}', array)
         sample = dict(case_id=case_id, inputs=crossings, output_routes=routes)
         sample_path = case_directory / 'sample_manifest.json'
         sample_path.write_text(json.dumps(sample, indent=2) + '\n')
@@ -738,8 +768,9 @@ def source_references(source_directory, model_path, inputs_manifest):
             references.append(str(external.relative_to(source_directory)))
     manifest = json.loads(Path(inputs_manifest).read_text())
     for entry in manifest['inputs']:
-        relative_path(source_directory, entry['csv'])
-        references.append(entry['csv'])
+        name = entry['file'] if entry.get('format') == 'raw' else entry['csv']
+        relative_path(source_directory, name)
+        references.append(name)
     return json.dumps(list(dict.fromkeys(references)))
 
 

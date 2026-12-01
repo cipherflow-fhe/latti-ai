@@ -17,7 +17,7 @@ try{
    const split=await tools.prepareSplit({source:{directory:source,modelPath:'model.onnx',inputsManifest:await source.getFileHandle('inputs.json')},ratio:'0.5'}),prefix=await tools.exportPrefix({split});
    const inputs={samples:Array.from({length:3},(_,i)=>({case_id:'sample-'+i,inputs:[{name:'input',csv:'input.csv',shape:[1,512],axes:['N','F']}]}))};const results=[];
    for(const executionProvider of ['wasm','auto','webgpu']){
-    const run=await tools.runPrefix({prefix,inputDirectory:source,inputsManifest:new File([JSON.stringify(inputs)],'inputs.json'),executionProvider});
+    const run=await tools.runPrefix({prefix,outputFormat:'csv',inputDirectory:source,inputsManifest:new File([JSON.stringify(inputs)],'inputs.json'),executionProvider});
     const metadata=JSON.parse(await(await run.manifest.getFile()).text()),dir=await run.directory.getDirectoryHandle('run'),batch=JSON.parse(await(await(await dir.getFileHandle('run_manifest.json')).getFile()).text());
     if(metadata.prefixExecution.sessionCreations!==1||metadata.prefixExecution.runs!==3||metadata.runtimeMetrics.workspacePeakFiles>32)throw Error('Unbounded/repeated prefix session');
     for(const record of batch.samples){const sample=await(await dir.getDirectoryHandle('cases')).getDirectoryHandle(record.case_id),spec=JSON.parse(await(await(await sample.getFileHandle('sample_manifest.json')).getFile()).text());

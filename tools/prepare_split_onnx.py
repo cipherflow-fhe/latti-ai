@@ -202,11 +202,29 @@ def load_inputs(model, entries, base_dir, model_kind='standard', *, timings=None
             raise ValueError(f'Input dtype disagrees with ONNX: {value.name}')
         if dtype.kind not in 'fiub':
             raise ValueError(f'Unsupported CSV dtype: {dtype}')
-        path = (base_dir / entry['csv']).resolve()
+        binary = entry.get('format') == 'raw'
+        path = (base_dir / (entry['file'] if binary else entry['csv'])).resolve()
         started = time.perf_counter() if timings is not None else 0
-        array = np.loadtxt(path, delimiter=',', dtype=dtype, ndmin=1)
+        if binary:
+            if (
+                not path.is_relative_to(Path(base_dir).resolve())
+                or entry.get('order') != 'C'
+                or entry.get('byte_order') != 'little'
+            ):
+                raise ValueError('Invalid raw tensor path/order/byte order')
+            size = math.prod(shape) * dtype.itemsize
+            if size > 32 * 1024**2 or path.stat().st_size != size or int(entry.get('bytes', -1)) != size:
+                raise ValueError('Raw tensor byte size differs from shape/dtype')
+            array = np.fromfile(path, dtype=dtype.newbyteorder('<'))
+            if 'sha256' in entry and sha256(path) != entry['sha256']:
+                raise ValueError('Raw tensor hash mismatch')
+        else:
+            if entry.get('format') not in (None, 'csv'):
+                raise ValueError('Unknown input tensor format')
+            array = np.loadtxt(path, delimiter=',', dtype=dtype, ndmin=1)
         if timings is not None:
-            timings['csvParseMs'] = timings.get('csvParseMs', 0) + (time.perf_counter() - started) * 1000
+            metric = 'binaryLoadMs' if binary else 'csvParseMs'
+            timings[metric] = timings.get(metric, 0) + (time.perf_counter() - started) * 1000
             started = time.perf_counter()
         if array.size != math.prod(shape) or not np.isfinite(array).all():
             raise ValueError(f'CSV shape/count or finite-value check failed: {value.name}')
@@ -215,7 +233,8 @@ def load_inputs(model, entries, base_dir, model_kind='standard', *, timings=None
             timings['arrayCheckMs'] = timings.get('arrayCheckMs', 0) + (time.perf_counter() - started) * 1000
             started = time.perf_counter()
         if include_metadata:
-            entry.update(csv=str(path), sha256=sha256(path), shape=shape, dtype=str(dtype), order='C')
+            entry.update(sha256=sha256(path), shape=shape, dtype=str(dtype), order='C')
+            entry.update(file=str(path), path=str(path)) if binary else entry.update(csv=str(path))
             if timings is not None:
                 timings['inputHashMs'] = timings.get('inputHashMs', 0) + (time.perf_counter() - started) * 1000
         elif timings is not None:
@@ -404,11 +423,12 @@ def prepare_steps(
     if model_kind in ('bert', 'vit'):
         # The established transformer reference reads CSV decimals as float64,
         # independently of the source ONNX input dtype used for split feeds.
-        original_feeds = transformer_reference._load_inputs(
-            model,
-            {name: entry['csv'] for name, entry in entries.items()},
-            input_shapes={name: entry['shape'] for name, entry in entries.items()},
-        )
+        original_feeds = {
+            name: feeds[name].astype(np.float64)
+            if entry.get('format') == 'raw'
+            else np.loadtxt(entry['csv'], delimiter=',', dtype=np.float64).reshape(entry['shape'])
+            for name, entry in entries.items()
+        }
         original = yield {
             'stage': 'original-reference',
             'model': model,

@@ -1,11 +1,14 @@
 import './wasm_exec.js';
 import {openParameterPool} from './parameter-pool.js';
+import {openInputPool,openDecryptPool,orderedInputs} from './input-pool.js';
 import {openSetupKeyPool} from './setup-key-pool.js';
 import {BUILD_INFO} from './build-info.js';
 import {runnerOutputs} from './runner-output.js';
 import {csvChunks} from './csv.js';
 import {openParameterModel} from './parameter-model.js';
-import {stageCSV,numericToCSV} from './csv.js';
+import {stageCSV} from './csv.js';
+import {decryptTensor} from './decrypt.js';
+import {rawTensorSource,exportTensorCSV} from './tensor.js';
 import {writeZip,openZip,checkedZipName} from './zip.js';
 import {fileOf,fileSource,safeName,setErrorMessage,writeFile,copyFile,pump,jobDirectory,cleanupOrphanJobs,cleanupAfter,artifact,commit} from './io.js';
 
@@ -66,7 +69,7 @@ const core = (operation,...args) => {
   return result;
 };
 
-let state='initializing',keyReady=false,task,profile,keyDirectory,taskDirectory,initialParameters,keyIdentity,inputContract;
+let state='initializing',keyReady=false,privateContext,task,profile,keyDirectory,taskDirectory,initialParameters,keyIdentity,inputContract;
 let active,queue=Promise.resolve(),closing=false,lastProgress=0;
 const cancelled=()=>Object.assign(new Error('Operation cancelled'),{code:'CANCELLED'});
 const check=()=>{if(active?.controller.signal.aborted) throw cancelled();};
@@ -76,7 +79,7 @@ const read=async(directory,name,maxBytes=64*1024*1024)=>{
   return file.text();
 };
 const progress=(phase,bytes,result={},final=false)=>{
-  active.progress={phase,bytes:String(bytes),elapsedMs:performance.now()-active.start,wasmBytes:go.mem.buffer.byteLength,heapBytes:result.heapBytes||0,chunkBytes:result.data?.chunk?.byteLength||0,inFlightChunks:result.data?.chunk?1:0,...(active.entry?{entry:active.entry}:{}),...(result.completedEntries?{completedEntries:result.completedEntries}:{}),final};
+  active.progress={phase,bytes:String(bytes),elapsedMs:performance.now()-active.start,wasmBytes:go.mem.buffer.byteLength,heapBytes:result.heapBytes||0,chunkBytes:result.data?.chunk?.byteLength||0,inFlightChunks:result.data?.chunk?1:0,...(result.inputPool?{inputPool:result.inputPool}:{}),...(result.decryptPool?{decryptPool:result.decryptPool}:{}),...(active.entry?{entry:active.entry}:{}),...(result.completedEntries?{completedEntries:result.completedEntries}:{}),final};
   const now=performance.now();if(!final&&now-lastProgress<100) return;lastProgress=now;
   send('progress',active.requestId,active.jobId,{progress:active.progress});
 };
@@ -212,7 +215,7 @@ async function setup(options={}) {
   await assertAbsent(publicDir,'manifest.json');
   for(const [dir,name] of [[publicDir,'eval_context.bin'],[privateDir,'full_context.bin']])await assertAbsent(dir,name);
   const job=await jobDirectory(active.jobId),created=[];let failure,pool,committed=false;
-  keyReady=false;
+  keyReady=false;privateContext=undefined;
   try {
     const pending=await keyDirectory.getFileHandle('pending.json',{create:true});created.push([keyDirectory,'pending.json']);
     await writeFile(pending,JSON.stringify({profileId:profile.profileId,jobId:active.jobId}));
@@ -268,35 +271,42 @@ async function setup(options={}) {
   }finally{await cleanupAfter(failure,[...pool?[()=>pool.close()]:[],()=>job.cleanup()]);}
 }
 
-async function openRunIndex(run,contract) {
+async function openRunIndex(run,contract,metrics={}) {
+  const started=performance.now();
+  Object.assign(metrics,{runManifestsRead:0,sampleManifestsRead:0,runIndexMs:0,sampleManifestMs:0,crossingHashMs:0});
   const manifestFile=await run.manifest.getFile();
   if(manifestFile.size>1024*1024)throw new Error('Run manifest exceeds metadata budget');
   const manifest=JSON.parse(await manifestFile.text());
   if(manifest.kind!=='run'||manifest.schema!=='latti-ai.browser-model-artifact.v1')throw new Error('A runPrefix artifact is required');
-  const get=async name=>{
+  const get=async(name,expectedHash)=>{
     if(typeof name!=='string'||!name||/[\\\0:]/.test(name)||name.split('/').some(p=>!p||p==='.'||p==='..'))throw new Error('Invalid run artifact path');
     let directory=run.directory;const parts=name.split('/');
     for(const part of parts.slice(0,-1))directory=await directory.getDirectoryHandle(part);
     const file=await(await directory.getFileHandle(parts.at(-1))).getFile(),expected=manifest.files[name];
-    if(!expected||file.size!==expected.bytes||file.size>128*1024*1024)throw new Error('Run artifact size differs');
-    const sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
+    if(!expected||expectedHash&&expected.sha256!==expectedHash||file.size!==expected.bytes||file.size>128*1024*1024)throw new Error('Run artifact size/hash binding differs');
+    const mark=performance.now(),sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
+    if(expectedHash)metrics.crossingHashMs+=performance.now()-mark;
     if(sha!==expected.sha256)throw new Error('Run artifact hash mismatch');
     return file;
   };
   const binding=JSON.parse(await(await get(manifest.entry)).text());
+  metrics.runManifestsRead++;
   if(binding.split_manifest_sha256!==contract.manifest_sha256)throw new Error('Run is bound to a different split');
   const samples=new Map();
   for(const item of binding.samples||[]){
     if(samples.has(item.case_id))throw new Error('Duplicate run sample');
     samples.set(item.case_id,item);
   }
-  return {async sample(caseId){
+  metrics.runIndexMs=performance.now()-started;
+  return {cases:[...samples.keys()],async sample(caseId){
+    const started=performance.now();
     const selected=caseId===undefined?{manifest:binding.sample_manifest,manifest_sha256:binding.sample_manifest_sha256}:samples.get(caseId);
     if(!selected?.manifest)throw new Error('Run sample is missing');
     const samplePath=manifest.entry.slice(0,manifest.entry.lastIndexOf('/')+1)+selected.manifest;
     if(manifest.files[samplePath]?.sha256!==selected.manifest_sha256)throw new Error('Run sample manifest binding differs');
     const sample=JSON.parse(await(await get(samplePath)).text());
     if(caseId!==undefined&&sample.case_id!==caseId)throw new Error('Run sample identity differs');
+    metrics.sampleManifestsRead++;metrics.sampleManifestMs+=performance.now()-started;
     return {sample,samplePath,get};
   }};
 }
@@ -304,44 +314,51 @@ async function openRun(run,contract,caseId) {
   return (await openRunIndex(run,contract)).sample(caseId);
 }
 
-async function transform(encrypting,options,work) {
-  const started=performance.now(),timings={};
-  requireFeature(encrypting?options.inputName:options.outputName,encrypting);check();
-  const source=await fileOf(encrypting?options.inputFile:options.ciphertextFile);
-  if(encrypting&&inputContract) {
+async function bindInput(options,source,{boundSample,boundSourceVerified=false}={}) {
+  let tensor=options.inputTensor;
+  if(inputContract) {
     const entry=inputContract.inputs.find(input=>input.feature_id===options.inputName);
     if(!entry)throw new Error('Input feature is absent from split contract');
     let expected=entry.sha256;
     if(options.run) {
-      const {sample}=options.runIndex?await options.runIndex.sample(options.caseId):await openRun(options.run,inputContract,options.caseId);
+      const {sample}=boundSample||await openRun(options.run,inputContract,options.caseId);
       const actual=sample.inputs.find(input=>input.name===entry.name);
-      if(!actual||JSON.stringify(actual.shape)!==JSON.stringify(entry.shape)||actual.dtype!==entry.dtype||actual.representation!==entry.representation)throw new Error('Run crossing interface differs');
+      if(!actual||JSON.stringify(actual.shape)!==JSON.stringify(entry.shape)||JSON.stringify(actual.axes)!==JSON.stringify(entry.axes)||actual.dtype!==entry.dtype||actual.representation!==entry.representation)throw new Error('Run crossing interface differs');
       expected=actual.sha256;
+      tensor=actual.format==='raw'?actual:undefined;
     }
-    const job=await jobDirectory(active.jobId+'-binding');let failure;
-    try {if(await hashFile(source,job.directory,'input')!==expected)throw new Error('Crossing CSV content differs from bound sample');}
-    catch(error){failure=error;throw error;}finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
+    if(!boundSourceVerified){
+      const job=await jobDirectory(active.jobId+'-binding');let failure;
+      try {if(await hashFile(source,job.directory,'input')!==expected)throw new Error('Crossing content differs from bound sample');}
+      catch(error){failure=error;throw error;}finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
+    }
   }
+  return tensor;
+}
+
+async function transform(encrypting,options,work,{prepared}={}) {
+  const started=performance.now(),timings={};
+  requireFeature(encrypting?options.inputName:options.outputName,encrypting);check();
+  const source=await fileOf(encrypting?options.inputFile:options.ciphertextFile);
+  const tensor=encrypting?(prepared?prepared.tensor:await bindInput(options,source)):undefined;
   timings.bindingMs=performance.now()-started;
-  const name=safeName(source.name.replace(encrypting?/\.csv$/i:/\.ct\.bin$/i,'')+(encrypting?'.ct.bin':'.csv'));
+  const outputFormat=options.outputFormat??'bin';
+  if(!encrypting&&!['bin','csv'].includes(outputFormat))throw new Error('Invalid plaintext output format');
+  const name=safeName(source.name.replace(encrypting?/\.(csv|bin)$/i:/\.ct\.bin$/i,'')+(encrypting?'.ct.bin':outputFormat==='bin'?'.bin':'.csv'));
   const numeric=await work.getFileHandle('numeric.tmp',{create:true});
   if(encrypting) {
     let mark=performance.now();
-    const bytes=await stageCSV(source,numeric,check);
-    timings.csvStageMs=performance.now()-mark;mark=performance.now();
-    const outputs=await pump(core,'encrypt',[options.inputName,String(bytes)],work,{values:fileSource(numeric)},check,progress,{chunkBytes:1048576,ioMode:'auto'});
+    let values;
+    if(tensor){values=rawTensorSource(source,tensor);timings.binaryPrepareMs=performance.now()-mark;}
+    else{await stageCSV(source,numeric,check);values=fileSource(numeric);timings.csvStageMs=performance.now()-mark;}
+    const bytes=await values.size;mark=performance.now();
+    const outputs=await pump(core,'encrypt',[options.inputName,String(bytes)],work,{values},check,progress,{chunkBytes:1048576,ioMode:'auto'});
     timings.cryptoMs=performance.now()-mark;timings.cryptoDetail=outputs.timings;timings.totalMs=performance.now()-started;
     return {name,file:outputs.get('ciphertext').handle,role:'ciphertext',timings};
   }
-  let mark=performance.now();
-  // File snapshots support readAt directly; a second ciphertext copy is unnecessary.
-  timings.ciphertextStageMs=performance.now()-mark;mark=performance.now();
-  const outputs=await pump(core,'decrypt',[options.outputName,String(source.size)],work,{ciphertext:fileSource(source)},check,progress);
-  timings.cryptoMs=performance.now()-mark;timings.cryptoDetail=outputs.timings;mark=performance.now();
-  const csv=options.plaintextTarget||await work.getFileHandle('plaintext.part',{create:true});
-  await numericToCSV(await outputs.get('values').handle.getFile(),csv,check);
-  timings.numericToCSVMs=performance.now()-mark;timings.totalMs=performance.now()-started;
-  return {name,file:csv,role:'plaintext',timings,direct:!!options.plaintextTarget};
+  const result=await decryptTensor({core,source,work,target:options.plaintextTarget,outputName:options.outputName,
+    packing:task.task_output_param[options.outputName],outputFormat,check,progress});
+  return {...result,name,timings:{...result.timings,bindingMs:timings.bindingMs,totalMs:performance.now()-started}};
 }
 
 async function single(encrypting,options) {
@@ -353,8 +370,8 @@ async function single(encrypting,options) {
     const file=await destination.getFileHandle(converted.name,{create:true});
     await copyFile(converted.file,file,check);check();
     const ref=await artifact(destination,converted.name,converted.role,file,profile.profileId);
-    const manifest=await commit(destination,[ref],profile.profileId);
-    retained=true;return {...ref,manifest};
+    const manifest=await commit(destination,[ref],profile.profileId,converted.tensor?{tensor:{...converted.tensor,file:converted.name}}:{});
+    retained=true;return {...ref,manifest,...(converted.tensor?{tensor:converted.tensor}:{})};
   } catch(error) {failure=error;throw error;} finally {
     const actions=[];
     if(!retained&&options.outputDirectory&&destination) actions.push(()=>options.outputDirectory.removeEntry(active.jobId,{recursive:true}));
@@ -397,15 +414,16 @@ async function decryptOutputs(options) {
         const ids=Object.keys(contract.output_map).filter(id=>contract.output_map[id]===route.name);
         if(ids.length!==1)throw new Error('Ambiguous output route');
         const work=await job.directory.getDirectoryHandle('work-'+index,{create:true});
-        const converted=await transform(false,{outputName:ids[0],ciphertextFile:new File([outputs.get(ids[0])],ids[0]+'.ct.bin')},work);
+        const converted=await transform(false,{outputName:ids[0],ciphertextFile:new File([outputs.get(ids[0])],ids[0]+'.ct.bin'),outputFormat:'csv'},work);
         await copyFile(converted.file,file,check);
         await job.directory.removeEntry('work-'+index,{recursive:true});
       } else {
         const reference=route.plaintext;
         if(!reference)throw new Error('Split lacks portable plaintext output routes; prepare it again');
         const referencePath=run?run.samplePath:splitPath;
-        const source=await(run?run.get:get)(referencePath.slice(0,referencePath.lastIndexOf('/')+1)+reference.csv);
-        await copyFile(source,file,check);
+        const source=await(run?run.get:get)(referencePath.slice(0,referencePath.lastIndexOf('/')+1)+(reference.file||reference.csv));
+        if(reference.format==='raw')await exportTensorCSV({inputFile:source,tensor:{...reference,axes:route.shape.map((_,i)=>'D'+i)},outputFile:file,check});
+        else await copyFile(source,file,check);
       }
       let count=0;
       for await(const values of csvChunks(await file.getFile())){check();count+=values.length;}
@@ -524,7 +542,7 @@ async function provisionRunner(options) {
   }
 }
 
-async function preflightServer(options) {
+async function preflightServer(options,runIndex) {
   const expected=inputNames(),provided=Object.keys(options.inputDirectories||{}).sort();
   if(JSON.stringify(expected)!==JSON.stringify(provided)) throw new Error('Input directories must match the exact task input IDs');
   const maps=new Map();let cases;
@@ -536,12 +554,8 @@ async function preflightServer(options) {
     cases??=byCase;maps.set(name,byCase);
   }
   const ids=[...cases.values()].map(value=>value.id).sort();
-  if(options.run&&inputContract) {
-    const metadata=JSON.parse(await(await options.run.manifest.getFile()).text());
-    let directory=options.run.directory;const parts=metadata.entry.split('/');
-    for(const part of parts.slice(0,-1))directory=await directory.getDirectoryHandle(safeName(part));
-    const binding=JSON.parse(await read(directory,safeName(parts.at(-1))));
-    const bound=binding.samples?.map(sample=>sample.case_id).sort();
+  if(runIndex) {
+    const bound=[...runIndex.cases].sort();
     if(JSON.stringify(bound)!==JSON.stringify(ids))throw new Error('Run and encryption batch case sets differ');
   }
   return {names:expected,maps,cases:ids};
@@ -574,6 +588,13 @@ async function expectedCases(batch) {
 
 async function batch(encrypting,options) {
   const started=performance.now(),timings={transforms:{},completedEntries:0};
+  const inputWorkers=encrypting?(options.inputWorkers??(options.mode==='server'?4:1)):1;
+  const decryptWorkers=encrypting?1:(options.decryptWorkers??4);
+  if(![1,2,4].includes(inputWorkers)||inputWorkers>1&&options.mode!=='server')throw Error('inputWorkers supports 1, 2 or 4 in server mode');
+  if(![1,2,4].includes(decryptWorkers))throw Error('decryptWorkers must be 1, 2 or 4');
+  if(!encrypting&&!privateContext)throw Error('Model-side private keys are required for decryption');
+  if(encrypting)timings.inputWorkers=inputWorkers;
+  else timings.decryptWorkers=decryptWorkers;
   const addTimings=(target,source)=>{for(const [name,value]of Object.entries(source||{})){
     if(typeof value==='number')target[name]=(target[name]||0)+value;
     else if(value&&typeof value==='object')addTimings(target[name]??={},value);
@@ -585,39 +606,93 @@ async function batch(encrypting,options) {
     requireFeature(options.outputName,false);
     if(Object.keys(task.task_output_param).length!==1) throw new Error('Server naming requires one selected task output');
   }
-  const preflight=server&&encrypting?await preflightServer(options):undefined;
-  const runIndex=server&&encrypting&&options.run&&inputContract?await openRunIndex(options.run,inputContract):undefined;
+  const binding={runManifestsRead:0,sampleManifestsRead:0,runIndexMs:0,sampleManifestMs:0,crossingHashMs:0,sourceBindingMs:0,totalMs:0};
+  const runIndex=server&&encrypting&&options.run&&inputContract?await openRunIndex(options.run,inputContract,binding):undefined;
+  if(server&&encrypting)timings.binding=binding;
+  const directRun=server&&encrypting&&options.run&&!options.inputDirectories;
+  let preflight;
+  if(directRun){
+    if(!runIndex)throw Error('A bound prefix run is required for tensor encryption');
+    const cases=runIndex.cases,seen=new Set();
+    for(const id of cases){safeName(id);checkedZipName(id);const key=id.normalize('NFC').toLowerCase();if(id.includes('__')||seen.has(key))throw Error('Invalid or duplicate run case ID');seen.add(key);}
+    if(!cases.length||cases.length>100000)throw Error('Invalid run case count');
+    preflight={names:inputNames(),cases:[...cases].sort()};
+  }else preflight=server&&encrypting?await preflightServer(options,runIndex):undefined;
   const list=!server?await files(options.inputDirectory,encrypting?/\.csv$/i:/\.ct\.bin$/i):undefined;
   if(list&&!list.length) throw new Error('Empty input directory');
   if(!server) requireFeature(encrypting?options.inputName:options.outputName,encrypting);
-  const job=await jobDirectory(active.jobId);let retained=false,writer,failure,count=0n;
+  const job=await jobDirectory(active.jobId);let retained=false,writer,failure,pool,count=0n;
   try {
     const output=options.outputDirectory?await options.outputDirectory.getDirectoryHandle(active.jobId,{create:true}):await job.directory.getDirectoryHandle('output',{create:true});
     const work=await job.directory.getDirectoryHandle('work',{create:true});
     const entries=await output.getFileHandle('entries.jsonl',{create:true});writer=await entries.createWritable();
     let archive;
+    const decryptEntries=async function*(tasks){
+      if(decryptWorkers>1){
+        pool=await openDecryptPool({workers:decryptWorkers,config:JSON.stringify(task),directory:work,signal:active.controller.signal,
+          key:{...privateContext,parameters:initialParameters,bootstrap:profile.keyPlan.bootstrapping,profileId:profile.profileId,keyIdentity},
+          onProgress:(lane,p,metrics)=>progress('decrypt-worker-'+lane,p.bytes,{decryptPool:{worker:lane,wasmBytes:metrics.workerWasmPeakBytes.reduce((a,b)=>a+b,0)}})});
+        timings.pool=pool.metrics;
+      }
+      const started=performance.now(),metrics=pool?.metrics||{peakOutstanding:0};
+      for await(const {task:entry,result}of orderedInputs(tasks,(entry,lane)=>pool?pool.decrypt(entry,lane):
+        transform(false,{outputName:entry.outputName,ciphertextFile:entry.source,plaintextTarget:entry.target,outputFormat:entry.outputFormat},work),decryptWorkers,metrics)){
+        check();active.entry=entry.name;
+        yield {entry,result};
+      }
+      timings.decryptionPipelineMs=performance.now()-started;
+    };
     const record=async(case_id,converted,name=converted.name)=>{
       check();safeName(name);const file=await output.getFileHandle(name,{create:true});
       if(!converted.direct)await copyFile(converted.file,file,check);
       const ref=await artifact(output,name,converted.role,file,profile.profileId);
-      await writer.write(JSON.stringify({case_id,artifactId:ref.artifactId,role:ref.role,path:name,bytes:ref.bytes})+'\n');count++;
+      await writer.write(JSON.stringify({case_id,artifactId:ref.artifactId,role:ref.role,path:name,bytes:ref.bytes,...converted.tensor})+'\n');count++;
       completed(converted);
       return ref;
     };
     if(server&&encrypting) {
       const archiveFile=await output.getFileHandle('input.zip',{create:true}),spoolHandle=await work.getFileHandle('central.tmp',{create:true});
-      async function* zipEntries() {
-        for(const id of preflight.cases) for(const inputName of preflight.names) {
+      if(inputWorkers>1){
+        let mark=performance.now();
+        const exported=await pump(core,'export-public',[],work,{},check,progress,{chunkBytes:1048576,ioMode:'auto',requireSHA256:true});
+        const publicKey=exported.get('public'),file=await publicKey.handle.getFile();
+        timings.publicContextExportMs=performance.now()-mark;
+        pool=await openInputPool({workers:inputWorkers,config:JSON.stringify(task),directory:work,signal:active.controller.signal,
+          key:{file,reference:{bytes:String(publicKey.bytes),sha256:publicKey.sha256},parameters:initialParameters,bootstrap:profile.keyPlan.bootstrapping,profileId:profile.profileId,keyIdentity},
+          onProgress:(lane,p,metrics)=>progress('input-worker-'+lane,p.bytes,{inputPool:{worker:lane,wasmBytes:metrics.workerWasmPeakBytes.reduce((a,b)=>a+b,0)}})});
+        timings.pool=pool.metrics;
+      }
+      async function* tasks() {
+        for(const id of preflight.cases){
+          const boundSample=runIndex?await runIndex.sample(id):undefined;
+          for(const inputName of preflight.names) {
           active.entry=id+' / '+inputName;
-          check();const source=preflight.maps.get(inputName).get(id.normalize('NFC').toLowerCase()).file;
-          const converted=await transform(true,{inputName,inputFile:source,run:options.run,runIndex,caseId:id},work);
+          check();const mark=performance.now();let source;
+          if(directRun){
+            const {sample,samplePath,get}=boundSample,entries=sample.inputs.filter(v=>v.feature_id===inputName);
+            if(entries.length!==1||sample.inputs.length!==preflight.names.length)throw Error('Run crossing feature set differs');
+            const entry=entries[0];source=await get(samplePath.slice(0,samplePath.lastIndexOf('/')+1)+(entry.file||entry.csv),entry.sha256);
+          }else source=await fileOf(preflight.maps.get(inputName).get(id.normalize('NFC').toLowerCase()).file);
+          const tensor=await bindInput({inputName,run:options.run,caseId:id},source,{boundSample,boundSourceVerified:directRun});
+          binding.sourceBindingMs+=performance.now()-mark;
+          yield {id,inputName,source,tensor};
+        }}
+      }
+      async function* zipEntries() {
+        const metrics=pool?.metrics||{peakOutstanding:0};
+        for await(const {task:entry,result:converted}of orderedInputs(tasks(),(entry,lane)=>pool?pool.encrypt(entry,lane):
+          transform(true,{inputName:entry.inputName,inputFile:entry.source},work,{prepared:entry}),inputWorkers,metrics)){
+          const {id,inputName}=entry;active.entry=id+' / '+inputName;check();
           const name=preflight.names.length===1?id+'.ct':id+'__'+inputName+'.ct';
           yield {name,source:fileSource(converted.file)};
           await writer.write(JSON.stringify({case_id:id,inputName,path:name})+'\n');count++;
           completed(converted);
         }
       }
+      const zipStarted=performance.now();
       await writeZip(archiveFile,zipEntries(),{spoolHandle,forceZip64:!!options.forceZip64,check});
+      timings.encryptionZipPipelineMs=performance.now()-zipStarted;
+      binding.totalMs=binding.runIndexMs+binding.sampleManifestMs+binding.sourceBindingMs;
       archive=await artifact(output,'input.zip','ciphertext',archiveFile,profile.profileId);
     } else if(server) {
       const cases=await expectedCases(options.inputBatch);
@@ -630,31 +705,44 @@ async function batch(encrypting,options) {
         if(!cases.has(id)||seen.has(id)) throw new Error('Unexpected or duplicate server result: '+id);seen.add(id);
       }
       if(seen.size!==cases.size) throw new Error('Server result archive is missing cases');
-      for await(const entry of zip.entries()) {
-        check();const id=entry.name.slice(0,-'.result.bin'.length),file=await work.getFileHandle('result.ct.bin',{create:true});
-        await zip.readEntry(entry,file);
-        const plaintextTarget=await output.getFileHandle(id+'.csv',{create:true});
-        await record(id,await transform(false,{outputName:options.outputName,ciphertextFile:file,plaintextTarget},work),id+'.csv');
+      async function* decryptTasks(){
+        let index=0;
+        for await(const entry of zip.entries()) {
+          check();const id=entry.name.slice(0,-'.result.bin'.length),temporary='result-'+(index++)+'.ct.bin',file=await work.getFileHandle(temporary,{create:true});
+          await zip.readEntry(entry,file);
+          const name=id+(options.outputFormat==='csv'?'.csv':'.bin'),target=await output.getFileHandle(name,{create:true});
+          yield {id,name,source:await file.getFile(),target,outputName:options.outputName,outputFormat:options.outputFormat,temporary};
+        }
+      }
+      for await(const {entry,result}of decryptEntries(decryptTasks())){
+        await record(entry.id,result,entry.name);await work.removeEntry(entry.temporary);
       }
     } else {
       const names=new Set();
       for(const file of list) {
-        const name=safeName(file.name.replace(encrypting?/\.csv$/i:/\.ct\.bin$/i,'')+(encrypting?'.ct.bin':'.csv')),key=name.normalize('NFC').toLowerCase();
+        const name=safeName(file.name.replace(encrypting?/\.csv$/i:/\.ct\.bin$/i,'')+(encrypting?'.ct.bin':options.outputFormat==='csv'?'.csv':'.bin')),key=name.normalize('NFC').toLowerCase();
         if(names.has(key)) throw new Error('Duplicate output name: '+name);names.add(key);
       }
-      for(const file of list) {
+      if(encrypting)for(const file of list) {
         active.entry=file.name;
-        try {await record(file.name.replace(encrypting?/\.csv$/i:/\.ct\.bin$/i,''),await transform(encrypting,{...options,[encrypting?'inputFile':'ciphertextFile']:file},work));}
+        try {await record(file.name.replace(/\.csv$/i,''),await transform(true,{...options,inputFile:file},work));}
         catch(error) {throw setErrorMessage(error,file.name+': '+error.message);}
+      }else{
+        async function* decryptTasks(){for(const file of list){
+          const id=file.name.replace(/\.ct\.bin$/i,''),name=id+(options.outputFormat==='csv'?'.csv':'.bin');
+          yield {id,name,source:await fileOf(file),target:await output.getFileHandle(name,{create:true}),outputName:options.outputName,outputFormat:options.outputFormat};
+        }}
+        for await(const {entry,result}of decryptEntries(decryptTasks()))await record(entry.id,result,entry.name);
       }
     }
     await writer.close();writer=null;check();
-    const manifest=await commit(output,archive?[archive]:[],profile.profileId,{entries:'entries.jsonl',count:String(count),keyIdentity});
+    const manifest=await commit(output,archive?[archive]:[],profile.profileId,{entries:'entries.jsonl',count:String(count),keyIdentity,...(!encrypting?{format:options.outputFormat==='csv'?'csv':'raw'}:{})});
     retained=true;
     timings.totalMs=performance.now()-started;
     return {directory:output,manifest,count:String(count),timings,...(archive?{archive}:{})};
   } catch(error) {failure=error;throw error;} finally {
     const actions=[];
+    if(pool)actions.push(()=>pool.close());
     if(writer) actions.push(()=>writer.abort());
     if(!retained) {
       if(options.outputDirectory) actions.push(()=>options.outputDirectory.removeEntry(active.jobId,{recursive:true}));
@@ -701,10 +789,14 @@ async function operate(type,options) {
     return {profileId:profile.profileId};
   }
   if(type==='bindTask') return bindTask(options.clientDirectory);
-  if(type==='setup') return setup(options);
+  if(type==='setup') {
+    const result=await setup(options),ref=result.fullContext;
+    privateContext={file:await ref.file.getFile(),reference:{bytes:ref.bytes,sha256:ref.sha256}};
+    return result;
+  }
   if(type==='restore') {
     if(options.evaluationContext!==undefined&&!['defer','verify'].includes(options.evaluationContext))throw new Error('Unknown evaluation context validation mode');
-    keyReady=false;keyIdentity=undefined;
+    keyReady=false;keyIdentity=undefined;privateContext=undefined;
     const start=performance.now(),timings={};
     let mark=performance.now();const manifest=await keyManifest();timings.manifestMs=performance.now()-mark;
     const full=manifest.artifacts.find(ref=>ref.role==='private-full');
@@ -726,7 +818,7 @@ async function operate(type,options) {
       timings.totalMs=performance.now()-start;
     }catch(error){failure=error;keyIdentity=undefined;throw error;}
     finally{await cleanupAfter(failure,[()=>job.cleanup()]);}
-    keyReady=true;
+    keyReady=true;privateContext={file,reference:{bytes:full.bytes,sha256:full.sha256}};
     return {profileId:profile.profileId,keyIdentity,timings,evaluationContextValidation:options.evaluationContext==='verify'?'verified':'deferred'};
   }
   if(type==='validateEvaluationContext') {
@@ -739,7 +831,7 @@ async function operate(type,options) {
     const job=await jobDirectory(active.jobId);let failure,retained=false;
     try {
       if(importing) {
-        keyReady=false;keyIdentity=undefined;
+        keyReady=false;keyIdentity=undefined;privateContext=undefined;
         const file=await fileOf(options.inputFile);
         if(file.size>64*1024*1024)throw new Error('Public context exceeds profile bound');
         await pump(core,'import-public',['',String(file.size)],job.directory,{public:fileSource(file)},check,progress);
@@ -758,7 +850,7 @@ async function operate(type,options) {
       await cleanupAfter(failure,retained&&!options.outputDirectory?['public.part','hash-public'].map(name=>()=>job.directory.removeEntry(name,{recursive:true})): [()=>job.cleanup()]);
     }
   }
-  if(type==='close') {core('close');keyReady=false;task=undefined;return;}
+  if(type==='close') {core('close');keyReady=false;privateContext=undefined;task=undefined;return;}
   if(type==='provisionRunner') {
     if(!keyReady)throw new Error('Client keys must be setup or restored');
     return provisionRunner(options);

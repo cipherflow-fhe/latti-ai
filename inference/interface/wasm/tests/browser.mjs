@@ -16,13 +16,21 @@ const parameters=execFileSync('python3',['-c',`import json,sys
 v=json.load(open(sys.argv[1]))['CKKS']['12']
 v.update(poly_modulus_degree=4096,ring_type=1,n_slots=4096)
 print(json.dumps({'p':v},separators=(',',':')))` ,path.resolve(root,'../../lattisense/frontend/parameter.json')],{encoding:'utf8'}).trim();
+// Serve fault fixtures directly. Repeated CDP interception/unroute can stall
+// Chromium while dedicated Workers are being terminated between fault cases.
+const responses=new Map();
+const serveFault=async(pattern,action)=>action({fulfill:response=>responses.set(pattern.slice(3),response)});
+const clearFault=async pattern=>responses.delete(pattern.slice(3));
 const server=createServer(async(req,res)=>{
   try {
+    res.setHeader('Cache-Control','no-store');
     if(req.method==='POST'&&/^\/artifact\/[A-Za-z0-9._-]+$/.test(req.url)) {
       await pipeline(req,createWriteStream(path.join(artifacts,path.basename(req.url)),{mode:0o600}));res.end('saved');return;
     }
     if(req.url==='/') {res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>WASM 0.2.0 OPFS acceptance</title>');return;}
     const name=req.url.split('?')[0],base=name.startsWith('/dist/')?runtime:root;
+    const fault=responses.get(path.basename(name));
+    if(fault){res.statusCode=fault.status||200;res.setHeader('Content-Type',fault.contentType||'text/javascript');res.end(fault.body);return;}
     const file=path.resolve(base,'.'+(name.startsWith('/dist/')?name.slice(5):name));
     if(!file.startsWith(base+path.sep)) throw new Error('Invalid path');
     const data=await readFile(file);res.setHeader('Content-Type',name.endsWith('.wasm')?'application/wasm':name.endsWith('.json')?'application/json':'text/javascript');res.end(data);
@@ -127,14 +135,14 @@ try {
     const outputs=await root.getDirectoryHandle('results',{create:true});
     const encrypted=await client.encrypt({inputName:'input',inputFile:new File(['1.25,-2,0.03'],'input.csv'),outputDirectory:outputs});
     if(encrypted.file.name!=='input.ct.bin'||encrypted.role!=='ciphertext') throw new Error('Single-file artifact contract');
-    const decrypted=await client.decrypt({outputName:'output',ciphertextFile:encrypted.file,outputDirectory:outputs});
+    const decrypted=await client.decrypt({outputFormat:'csv',outputName:'output',ciphertextFile:encrypted.file,outputDirectory:outputs});
     const values=(await(await decrypted.file.getFile()).text()).trim().split(',').map(Number);
     if(values.some((v,i)=>Math.abs(v-[1.25,-2,0.03][i])>0.001)) throw new Error('Cross-session streaming roundtrip');
     let rejected=false;try {await client.setup();} catch {rejected=true;}if(!rejected) throw new Error('Existing key overwrite accepted');
     const csv=await root.getDirectoryHandle('csv',{create:true});
     for(const [name,data]of [['1.csv','1,2,3'],['10.CSV','10,11,12'],['图片 空格.csv','-1,0,1']]) await write(csv,name,data);
     const encryptedBatch=await client.encryptBatch({inputName:'input',inputDirectory:csv});
-    const decryptedBatch=await client.decryptBatch({outputName:'output',inputDirectory:encryptedBatch.directory});
+    const decryptedBatch=await client.decryptBatch({outputFormat:'csv',outputName:'output',inputDirectory:encryptedBatch.directory});
     if(encryptedBatch.count!=='3'||decryptedBatch.count!=='3') throw new Error('Disk batch summary');
     const manifest=JSON.parse(await(await decryptedBatch.manifest.getFile()).text());
     if(manifest.state!=='committed') throw new Error('Uncommitted batch published');
@@ -151,7 +159,7 @@ try {
     const archive=await root.getFileHandle('output.zip',{create:true}),spoolHandle=await root.getFileHandle('spool.tmp',{create:true});
     // Echo is a wire/OPFS fixture only; actual server acceptance is separate.
     await writeZip(archive,[{name:'001.result.bin',file:await ct.getFile()}],{spoolHandle,forceZip64:true});
-    const output=await client.decryptBatch({mode:'server',outputName:'output',inputFile:archive,inputBatch:input});
+    const output=await client.decryptBatch({mode:'server',outputFormat:'csv',outputName:'output',inputFile:archive,inputBatch:input});
     if(output.count!=='1') throw new Error('Server result count');
     const serverValues=(await(await(await output.directory.getFileHandle('001.csv')).getFile()).text()).trim().split(',').map(Number);
     if(serverValues.some((v,i)=>Math.abs(v-[1.25,-2,0.03][i])>0.001)) throw new Error('Server ZIP fixture differs');
@@ -242,13 +250,13 @@ try {
     await first.close();await second.close();
   },parameters);
   // Runtime fetch failure must settle open instead of leaving it pending.
-  await page.route('**/latti_client.wasm',route=>route.fulfill({status:404,body:'missing'}));
+  await serveFault('**/latti_client.wasm',route=>route.fulfill({status:404,body:'missing'}));
   const startupFailure=await page.evaluate(async()=>{
     const {openBrowserClient}=await import('/dist/index.js');
     try {await openBrowserClient({keyDirectory:await navigator.storage.getDirectory()});return false;} catch(error) {return error.message.includes('404');}
-  });assert(startupFailure);await page.unroute('**/latti_client.wasm');
+  });assert(startupFailure);await clearFault('**/latti_client.wasm');
   const workerSource=await readFile(path.join(runtime,'worker.js'),'utf8');
-  await page.route('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:workerSource.replace("  const now=performance.now();if(!final&&now-lastProgress<100) return;",`
+  await serveFault('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:workerSource.replace("  const now=performance.now();if(!final&&now-lastProgress<100) return;",`
   if(phase.startsWith('setup')&&BigInt(bytes)>1000n)runtimeFailed(new Error('injected WASM runtime exit'));
   const now=performance.now();if(!final&&now-lastProgress<100) return;`)}));
   await page.evaluate(async parameters=>{
@@ -258,14 +266,14 @@ try {
     let rejected=false;try{await client.setup();}catch(error){rejected=/injected WASM runtime exit/.test(error.message);}
     if(!rejected)throw new Error('Runtime exit did not settle setup');await client.close();
   },parameters);
-  await page.unroute('**/worker.js');
+  await clearFault('**/worker.js');
   await page.evaluate(async parameters=>{
     const {openBrowserClient}=await import('/dist/index.js');
     const keyDirectory=await(await navigator.storage.getDirectory()).getDirectoryHandle('runtime-exit-keys');
     const client=await openBrowserClient({keyDirectory,profile:{parameters,bootstrap:false}});
     try{await client.setup();await client.restore();}finally{await client.close();}
   },parameters);
-  await page.route('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:workerSource+`
+  await serveFault('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:workerSource+`
 const originalSlice=File.prototype.slice;
 let restoreReadFailed=false;
 File.prototype.slice=function(...args){
@@ -282,15 +290,15 @@ File.prototype.slice=function(...args){
       await client.restore();
     }finally{await client.close();}
   },parameters);
-  await page.unroute('**/worker.js');
+  await clearFault('**/worker.js');
   const buildInfo=await readFile(path.join(runtime,'build-info.js'),'utf8');
-  await page.route('**/build-info.js',route=>route.fulfill({contentType:'text/javascript',body:buildInfo.replace(/"build":"[^"]+"/,'"build":"mixed-package"')}));
+  await serveFault('**/build-info.js',route=>route.fulfill({contentType:'text/javascript',body:buildInfo.replace(/"build":"[^"]+"/,'"build":"mixed-package"')}));
   assert(await page.evaluate(async()=>{
     const {openBrowserClient}=await import('/dist/index.js');
     try {await openBrowserClient({keyDirectory:await navigator.storage.getDirectory()});return false;}
     catch(error) {return error.message.includes('WASM_BUILD_MISMATCH');}
   }),'Mixed actual Worker/WASM build accepted');
-  await page.unroute('**/build-info.js');
+  await clearFault('**/build-info.js');
   // Faults execute inside a real Dedicated Worker against actual OPFS handles.
   for(const fault of ['write','close','cleanup']) {
     const original=await readFile(path.join(runtime,'io.js'),'utf8');
@@ -309,7 +317,7 @@ FileSystemDirectoryHandle.prototype.removeEntry=function(name,...args){
  if(globalThis.injectedFailure)throw new Error('injected removal failure: '+name);
  return originalRemove.call(this,name,...args);
 };`:''}`;
-    await page.route('**/io.js',route=>route.fulfill({contentType:'text/javascript',body:original+hook}));
+    await serveFault('**/io.js',route=>route.fulfill({contentType:'text/javascript',body:original+hook}));
     await page.evaluate(async({parameters,fault})=>{
       const {openBrowserClient}=await import('/dist/index.js');
       const keyDirectory=await(await navigator.storage.getDirectory()).getDirectoryHandle('fault-'+fault,{create:true});
@@ -330,7 +338,7 @@ FileSystemDirectoryHandle.prototype.removeEntry=function(name,...args){
       }
       await client.close();
     },{parameters,fault});
-    await page.unroute('**/io.js');
+    await clearFault('**/io.js');
   }
   for(const fault of ['write','flush']) {
     const original=await readFile(path.join(runtime,'file-writer.js'),'utf8');
@@ -344,7 +352,7 @@ FileSystemFileHandle.prototype.createSyncAccessHandle=async function(...args){
   const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
  }});
 };`;
-    await page.route('**/file-writer.js',route=>route.fulfill({contentType:'text/javascript',body:original+hook}));
+    await serveFault('**/file-writer.js',route=>route.fulfill({contentType:'text/javascript',body:original+hook}));
     await page.evaluate(async({parameters,fault})=>{
       const {openBrowserClient}=await import('/dist/index.js');
       const root=await navigator.storage.getDirectory(),keys=await root.getDirectoryHandle('sync-fault-'+fault,{create:true});
@@ -360,7 +368,7 @@ FileSystemFileHandle.prototype.createSyncAccessHandle=async function(...args){
       }
       await client.close();
     },{parameters,fault});
-    await page.unroute('**/file-writer.js');
+    await clearFault('**/file-writer.js');
   }
   console.log(JSON.stringify({artifacts,taskChecks,keyRecovery,result},null,2));
 } finally {await browser.close();await new Promise(resolve=>server.close(resolve));}

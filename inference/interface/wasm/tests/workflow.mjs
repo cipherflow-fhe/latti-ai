@@ -97,7 +97,7 @@ try {
       await client.restore();await client.bindTask(task);
       const incoming=await root.getFileHandle('output.zip',{create:true}),response=await fetch('/artifact/output.zip');
       await response.body.pipeTo(await incoming.createWritable());
-      const result=await client.decryptBatch({mode:'server',outputName:JSON.parse(await(await(await task.getFileHandle('task_config.json')).getFile()).text()).task_output_id[0],inputFile:incoming,inputBatch:globalThis.inputBatch});
+      const result=await client.decryptBatch({mode:'server',outputFormat:'csv',outputName:JSON.parse(await(await(await task.getFileHandle('task_config.json')).getFile()).text()).task_output_id[0],inputFile:incoming,inputBatch:globalThis.inputBatch});
       const cases=await(await fetch('/artifact/cases.json')).json(),labels=new File([cases.map(sample=>JSON.stringify({case_id:sample.case_id,label:sample.label})+'\n').reverse().join('')],'labels.jsonl');
       const report=await root.getFileHandle('predictions.jsonl',{create:true});
       const statistics=await postprocess({results:result,labels,report});

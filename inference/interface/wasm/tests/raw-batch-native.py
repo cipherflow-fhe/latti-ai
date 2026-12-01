@@ -19,6 +19,20 @@ if os.environ.get('LATTI_BATCH_ORACLE_DEPS'):
 from evaluate_onnx_csv import expand_polynomials
 
 
+def input_array(root, entry):
+    if entry.get('format') == 'raw':
+        path = root / entry['file']
+        dtype = np.dtype(entry['dtype']).newbyteorder('<')
+        if (
+            entry.get('byte_order') != 'little'
+            or entry.get('order') != 'C'
+            or path.stat().st_size != np.prod(entry['shape']) * dtype.itemsize
+        ):
+            raise ValueError('Raw oracle input layout differs')
+        return np.fromfile(path, dtype).reshape(entry['shape'])
+    return np.loadtxt(root / entry['csv'], delimiter=',', dtype=entry.get('dtype', 'float32')).reshape(entry['shape'])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('operation', choices=['inputs', 'prepare-runner', 'zip-results', 'compare'])
@@ -87,7 +101,7 @@ def main():
             }
             report = {}
             for entry in sample['inputs']:
-                actual = np.loadtxt(root / 'prepared' / entry['csv'], delimiter=',').reshape(-1)
+                actual = input_array(root / 'prepared', entry).reshape(-1)
                 expected = references[entry['name']]
                 if actual.size != expected.size or not np.isfinite(actual).all():
                     raise ValueError('Preprocessing shape/finite check failed')
@@ -112,14 +126,13 @@ def main():
         reports = []
         reference = {}
         for sample in samples:
-            feeds = {
-                entry['name']: np.loadtxt(root / 'prepared' / entry['csv'], delimiter=',', dtype=np.float32).reshape(
-                    entry['shape']
-                )
-                for entry in sample['inputs']
-            }
+            feeds = {entry['name']: input_array(root / 'prepared', entry) for entry in sample['inputs']}
             expected = session.run(names, feeds)[0].reshape(-1)
-            actual = np.loadtxt(root / 'results' / (sample['case_id'] + '.csv'), delimiter=',').reshape(-1)
+            results_manifest = json.loads((root / 'results/manifest.json').read_text())
+            if results_manifest.get('format') == 'raw':
+                actual = np.fromfile(root / 'results' / (sample['case_id'] + '.bin'), '<f8')
+            else:
+                actual = np.loadtxt(root / 'results' / (sample['case_id'] + '.csv'), delimiter=',').reshape(-1)
             if expected.size != actual.size or not np.isfinite(actual).all():
                 raise ValueError('Output coverage failed')
             error = float(np.max(np.abs(actual.astype(np.float64) - expected.astype(np.float64))))

@@ -349,8 +349,9 @@ json.dumps(graph)
       if(!Array.isArray(sample.inputs)||!sample.inputs.length)throw new Error('Invalid prefix input manifest');
       let sampleBytes=0;
       for(const entry of sample.inputs) {
-        if(!entry||typeof entry.csv!=='string')throw new Error('Invalid prefix input manifest entry');
-        const file=await(await fileAt(message.inputDirectory,relative(entry.csv))).getFile();sampleBytes+=file.size;
+        const name=entry?.format==='raw'?entry.file:entry?.csv;
+        if(typeof name!=='string')throw new Error('Invalid prefix input manifest entry');
+        const file=await(await fileAt(message.inputDirectory,relative(name))).getFile();sampleBytes+=file.size;
         if(sampleBytes>128*1024*1024)throw new Error('Sample files exceed the validated 128 MiB browser profile');
       }
     }
@@ -360,7 +361,7 @@ json.dumps(graph)
       if(action==='load'){
         const entries=JSON.parse(text);activeInputs=[];
         for(const entry of entries){
-          const name=relative(entry.csv),destination=inputDirectory+'/'+name;
+          const name=relative(entry.format==='raw'?entry.file:entry.csv),destination=inputDirectory+'/'+name;
           if(activeInputs.includes(destination))continue;
           await copyIn(await fileAt(message.inputDirectory,name),destination);activeInputs.push(destination);
         }
@@ -381,8 +382,8 @@ json.dumps(graph)
     try{
       started=performance.now();
       const timings=await withGlobals({prefix_manifest:manifest.virtualRoot+'/'+manifest.entry,inputs_directory:inputDirectory,
-        inputs_manifest:inputDirectory+'/inputs.json',run_output:root+'/run',ort_run:ortRun,sample_io:sampleIO,session_mode:message.sessionMode??'auto'},
-        'await pipeline.run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest, run_output, ort_run, sample_io, session_mode)');
+        inputs_manifest:inputDirectory+'/inputs.json',run_output:root+'/run',ort_run:ortRun,sample_io:sampleIO,session_mode:message.sessionMode??'auto',output_format:message.outputFormat??'bin'},
+        'await pipeline.run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest, run_output, ort_run, sample_io, session_mode, output_format)');
       prefixTime('pythonPipelineMs',started);operation.prefixTimings.python=JSON.parse(timings);
       sessionMetrics=prefixSession?.metrics;
     }finally{const started=performance.now();await prefixSession?.close();prefixSession=undefined;prefixTime('sessionCloseMs',started);}

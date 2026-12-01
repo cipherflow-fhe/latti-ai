@@ -113,6 +113,48 @@ async def check():
     pipeline.export_prefix(split / 'split_manifest.json', public)
     assert {p.name for p in public.iterdir()} == {'model.onnx', 'compact.onnx.data', 'prefix.json'}
     spec = json.loads((public / 'prefix.json').read_text())
+    binary_input = root / 'binary-input'
+    binary_input.mkdir()
+    (np.arange(512, dtype=np.float32) + 0.25).astype('<f4').tofile(binary_input / 'input.bin')
+    raw_entry = dict(
+        name='input',
+        file='input.bin',
+        format='raw',
+        shape=[1, 512],
+        axes=['N', 'F'],
+        dtype='float32',
+        order='C',
+        byte_order='little',
+        bytes=2048,
+    )
+    (binary_input / 'inputs.json').write_text(json.dumps(dict(inputs=[raw_entry])))
+    # Transformer reference paths must accept raw inputs without a CSV lookup.
+    transformer_source = onnx.load(source / 'model.onnx')
+    transformer_source.graph.node[1].op_type = 'Add'
+    onnx.save_model(transformer_source, binary_input / 'transformer.onnx')
+    for kind in ('bert', 'vit'):
+        reference_split = root / ('binary-' + kind)
+        prepare(
+            binary_input / 'transformer.onnx',
+            reference_split,
+            [raw_entry],
+            '0.5',
+            base_dir=binary_input,
+            model_kind=kind,
+        )
+        with np.load(reference_split / 'original_full_onnx_outputs.npz') as outputs:
+            np.testing.assert_array_equal(outputs['output'], np.arange(512, dtype=np.float64).reshape(1, 512) + 118.375)
+    binary_result = root / 'binary-result'
+    await pipeline.run_exported_prefix(
+        public / 'prefix.json', binary_input, binary_input / 'inputs.json', binary_result, ort_run, output_format='bin'
+    )
+    raw_sample = json.loads((binary_result / 'sample_manifest.json').read_text())
+    crossing = raw_sample['inputs'][0]
+    assert crossing['format'] == 'raw' and crossing['byte_order'] == 'little' and 'csv' not in crossing
+    np.testing.assert_array_equal(
+        np.fromfile(binary_result / crossing['file'], '<f4'), np.arange(512, dtype=np.float32) + 1.25
+    )
+    assert not list(binary_result.glob('*.csv'))
     model = onnx.load(public / 'model.onnx')
     assert 'suffix_weight' not in {v.name for v in model.graph.initializer}
     assert np.float32(117.125).tobytes() * 32 not in (public / 'compact.onnx.data').read_bytes()

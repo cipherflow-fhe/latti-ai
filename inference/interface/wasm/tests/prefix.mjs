@@ -38,7 +38,7 @@ try {
       const inputs=await opfs.getDirectoryHandle('csv-only',{create:true});
       await write(inputs,'input.csv',Array.from({length:512},(_,i)=>i+0.25).join(','));
       const binding={inputs:[{name:'input',csv:'input.csv',shape:[1,512],axes:['N','F']}]};
-      const run=await tools.runPrefix({prefix,sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')});
+      const run=await tools.runPrefix({prefix,outputFormat:'csv',sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')});
       const runMeta=JSON.parse(await(await run.manifest.getFile()).text());
       if(Object.keys(runMeta.files).some(name=>!name.startsWith('run/')))throw new Error('Run includes private inputs or models');
       const output=await run.directory.getDirectoryHandle('run');
@@ -48,7 +48,7 @@ try {
       const report=JSON.parse(await(await(await output.getFileHandle('run_manifest.json')).getFile()).text());
       if(report.weightLoading!=='on_demand'||report.weightReads.largestTensorBytes!==2048)throw new Error('Unbounded weight read');
       const batchBinding={samples:['case-a','case-b'].map(case_id=>({case_id,inputs:binding.inputs}))};
-      const batchRun=await tools.runPrefix({prefix,sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(batchBinding)],'inputs.json')});
+      const batchRun=await tools.runPrefix({prefix,outputFormat:'csv',sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(batchBinding)],'inputs.json')});
       const batchDirectory=await batchRun.directory.getDirectoryHandle('run');
       const batchReport=JSON.parse(await(await(await batchDirectory.getFileHandle('run_manifest.json')).getFile()).text());
       const batchMeta=JSON.parse(await(await batchRun.manifest.getFile()).text());
@@ -61,10 +61,10 @@ try {
         if(values.some((value,index)=>value!==index+1.25))throw new Error('Batch prefix output differs');
       }
       const bad=structuredClone(binding);bad.inputs[0].axes=['C','N'];
-      await reject(()=>tools.runPrefix({prefix,inputDirectory:inputs,inputsManifest:new File([JSON.stringify(bad)],'inputs.json')}),/shape\/axes/);
+      await reject(()=>tools.runPrefix({prefix,outputFormat:'csv',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(bad)],'inputs.json')}),/shape\/axes/);
       const data=await prefix.directory.getFileHandle('compact.onnx.data'),original=await data.getFile();
       await write(prefix.directory,data.name,new Uint8Array(original.size));
-      await reject(()=>tools.runPrefix({prefix,inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')}),/hash mismatch/);
+      await reject(()=>tools.runPrefix({prefix,outputFormat:'csv',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')}),/hash mismatch/);
       return {status:'passed',files,originalModelAndSplitDeleted:true,wholeWeightFileReadsForbidden:true,weightReads:report.weightReads,outputElements:actual.length,batchCount:batchReport.count};
     }finally{await tools.close();}
   });

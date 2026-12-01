@@ -58,7 +58,7 @@ run('save',async()=>{
 run('decrypt',async()=>{
   if(!inputBatch)throw new Error('Encrypt the matching input batch first.');
   const [inputFile]=await showOpenFilePicker();
-  results=await needClient().decryptBatch({mode:'server',outputName:task.task_output_id[0],inputFile,inputBatch});
+  results=await needClient().decryptBatch({mode:'server',outputName:task.task_output_id[0],inputFile,inputBatch,outputFormat:'csv'});
   status.textContent='Results decrypted. Choose the independent JSONL labels to create predictions.';
 });
 run('labels',async()=>{const [file]=await showOpenFilePicker();labels=await file.getFile();status.textContent='Labels selected.';});

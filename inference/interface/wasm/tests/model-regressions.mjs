@@ -50,7 +50,7 @@ export async function sampleAndBindingRegressions(key) {
   if(changed===sample)throw new Error('New sample did not change');
   await write(split.directory,'new-sample.csv',changed);
   const prefix=await modelTools.exportPrefix({split});
-  const run=await modelTools.runPrefix({prefix,inputDirectory:split.directory,inputsManifest:new File([JSON.stringify({inputs:[{name:'input',csv:'new-sample.csv',shape:[1,3,32,32],axes:['N','C','H','W']}]})],'inputs.json')});
+  const run=await modelTools.runPrefix({prefix,outputFormat:'csv',inputDirectory:split.directory,inputsManifest:new File([JSON.stringify({inputs:[{name:'input',csv:'new-sample.csv',shape:[1,3,32,32],axes:['N','C','H','W']}]})],'inputs.json')});
   const runMetadata=JSON.parse(await(await run.manifest.getFile()).text()),binding=JSON.parse(await(await(await fileAt(run.directory,runMetadata.entry)).getFile()).text());
   const samplePath=runMetadata.entry.slice(0,runMetadata.entry.lastIndexOf('/')+1)+binding.sample_manifest;
   const prepared=JSON.parse(await(await(await fileAt(run.directory,samplePath)).getFile()).text());
@@ -84,7 +84,7 @@ export async function newSampleOutputRoutes() {
   const digest=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
   await write(split.directory,'new.csv',Array.from({length:512},(_,i)=>(i+1)/512).join('\n'));
   const tools=await api.openBrowserModelTools();let run;
-  try{const prefix=await tools.exportPrefix({split});run=await tools.runPrefix({prefix,inputDirectory:split.directory,inputsManifest:new File([JSON.stringify({inputs:[{name:'input',csv:'new.csv',shape:[1,512],axes:['N','F']}]})],'inputs.json')});}finally{await tools.close();}
+  try{const prefix=await tools.exportPrefix({split});run=await tools.runPrefix({prefix,outputFormat:'csv',inputDirectory:split.directory,inputsManifest:new File([JSON.stringify({inputs:[{name:'input',csv:'new.csv',shape:[1,512],axes:['N','F']}]})],'inputs.json')});}finally{await tools.close();}
   const runMetadata=JSON.parse(await(await run.manifest.getFile()).text()),binding=JSON.parse(await(await(await get(run.directory,runMetadata.entry)).getFile()).text());
   const samplePath=runMetadata.entry.slice(0,runMetadata.entry.lastIndexOf('/')+1)+binding.sample_manifest;
   const sample=JSON.parse(await(await(await get(run.directory,samplePath)).getFile()).text());
