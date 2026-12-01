@@ -24,7 +24,7 @@ export async function mountPythonWorkspace(FS,jobId) {
   let saved;
   try{saved=JSON.parse(await(await(await root.getFileHandle('workspace.json')).getFile()).text());}
   catch(error){if(error.name!=='NotFoundError')throw error;}
-  const handles=[],free=[];let restoring;
+  const handles=[],free=[];let restoring,activeFiles=0,peakActiveFiles=0;
   try {
     for(let index=0;index<256;index++) {
       const file=await root.getFileHandle('file-'+index,{create:true}),handle=await file.createSyncAccessHandle();
@@ -34,7 +34,7 @@ export async function mountPythonWorkspace(FS,jobId) {
   const memfs=FS.filesystems.MEMFS;
   const fail=code=>{throw new FS.ErrnoError(code);};
   const release=node=>{
-    if(node.disk&&node.removed&&!node.openCount){node.disk.truncate(0);free.push(node.disk);node.disk=null;}
+    if(node.disk&&node.removed&&!node.openCount){node.disk.truncate(0);free.push(node.disk);node.disk=null;activeFiles--;}
   };
   const create=(parent,name,mode,device)=>{
     if(FS.isFile(mode)&&!free.length)fail(33); // EMFILE: bounded workspace file count.
@@ -46,6 +46,7 @@ export async function mountPythonWorkspace(FS,jobId) {
         free.splice(index,1);
       }else{node.disk=free.pop();node.disk.truncate(0);}
       node.openCount=0;node.stream_ops=streamOps;
+      activeFiles++;peakActiveFiles=Math.max(peakActiveFiles,activeFiles);
     }
     return node;
   };
@@ -102,7 +103,7 @@ export async function mountPythonWorkspace(FS,jobId) {
     restoring=entry;try{FS.mknod('/latti/jobs/'+entry.path,entry.mode,0);}finally{restoring=undefined;}
   }
   const flush=()=>{for(const handle of handles)handle.flush();};
-  return {flush,async checkpoint(){
+  return {flush,get metrics(){return {activeFiles,peakActiveFiles,fileSlots:handles.length};},async checkpoint(){
     const entries=[];
     const walk=(node,path='')=>{
       for(const [name,child]of Object.entries(node.contents||{})) {

@@ -43,11 +43,12 @@ export interface ModelSources {
 }
 export type DeploymentMode = 'client_encrypted_input' | 'server_provisioned_runner';
 export interface BrowserModelTools {
-  prepareSplit(options: {source: ModelSources; ratio: string; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
+  /** Worker lifetimes, not validation steps: default 1; isolated keeps every checkpoint. */
+  prepareSplit(options: {source: ModelSources; ratio: string; workerStages?: 1 | 2 | 'isolated'; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
   /** Export only the independent prefix graph, required weights and public interfaces. */
   exportPrefix(options: {split: ArtifactDirectory; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
   /** Execute an independent prefix, reading only each node's required weights. */
-  runPrefix(options: {prefix: ArtifactDirectory; inputDirectory: FileSystemDirectoryHandle; inputsManifest: FileSource; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
+  runPrefix(options: {prefix: ArtifactDirectory; inputDirectory: FileSystemDirectoryHandle; inputsManifest: FileSource; outputDirectory?: FileSystemDirectoryHandle; executionProvider?: 'auto' | 'webgpu' | 'wasm'; sessionMode?: 'auto' | 'nodes'}): Promise<ArtifactDirectory>;
   compileHighLevel(options: ({source: ModelSources; split?: never} | {split: ArtifactDirectory; source?: never}) & {
     deploymentMode: DeploymentMode; compileConfig?: FileSource; outputDirectory?: FileSystemDirectoryHandle;
     /** Record Python allocation peaks per high-level compilation step. */

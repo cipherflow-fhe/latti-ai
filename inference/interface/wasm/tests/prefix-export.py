@@ -75,6 +75,30 @@ async def ort_run(text):
 async def check():
     source = root / 'source'
     entry = fixtures(source)
+    checkpoint_source = root / 'checkpoint-source'
+    fixtures(checkpoint_source)
+    state = root / 'checkpoint-state'
+    state.mkdir()
+    pipeline.begin_split(
+        state, checkpoint_source, 'model.onnx', checkpoint_source / 'inputs.json', state / 'split', '0.5'
+    )
+    from unittest.mock import patch
+    import prepare_split_onnx
+
+    with (
+        patch.object(pipeline, 'validate_inputs', side_effect=AssertionError('Checkpoint rescanned inputs')),
+        patch.object(prepare_split_onnx, 'load_inputs', side_effect=AssertionError('Checkpoint reparsed CSV')),
+    ):
+        for _ in range(8):
+            step = json.loads(await pipeline.split_step(state, ort_run))
+            if step['complete']:
+                break
+        else:
+            raise AssertionError('Split checkpoint never completed')
+    assert not (state / 'split-inputs.npz').exists()
+    assert (
+        max(json.loads((state / 'split/split_manifest.json').read_text())['validation']['split_max_abs'].values()) == 0
+    )
     split = root / 'split'
     prepare(source / 'model.onnx', split, [entry], '0.5', base_dir=source)
     zero = root / 'zero'

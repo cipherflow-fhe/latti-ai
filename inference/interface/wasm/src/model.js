@@ -73,7 +73,11 @@ export async function openBrowserModelTools({onProgress,timeoutMs=1800000}={}) {
     const result=queue.then(run);queue=result.catch(()=>{});return result;
   };
   return {
-    prepareSplit: options=>request('prepareSplit',options),
+    prepareSplit(options) {
+      const workerStages=options.workerStages??1;
+      if(![1,2,'isolated'].includes(workerStages))return Promise.reject(new Error('Split workerStages must be 1, 2 or isolated'));
+      return request('prepareSplit',{...options,workerStages});
+    },
     exportPrefix: options=>request('exportPrefix',options),
     runPrefix: options=>request('runPrefix',options),
     compileHighLevel: options=>request('compileHighLevel',options),

@@ -38,7 +38,7 @@ try {
       const inputs=await opfs.getDirectoryHandle('csv-only',{create:true});
       await write(inputs,'input.csv',Array.from({length:512},(_,i)=>i+0.25).join(','));
       const binding={inputs:[{name:'input',csv:'input.csv',shape:[1,512],axes:['N','F']}]};
-      const run=await tools.runPrefix({prefix,inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')});
+      const run=await tools.runPrefix({prefix,sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(binding)],'inputs.json')});
       const runMeta=JSON.parse(await(await run.manifest.getFile()).text());
       if(Object.keys(runMeta.files).some(name=>!name.startsWith('run/')))throw new Error('Run includes private inputs or models');
       const output=await run.directory.getDirectoryHandle('run');
@@ -48,9 +48,11 @@ try {
       const report=JSON.parse(await(await(await output.getFileHandle('run_manifest.json')).getFile()).text());
       if(report.weightLoading!=='on_demand'||report.weightReads.largestTensorBytes!==2048)throw new Error('Unbounded weight read');
       const batchBinding={samples:['case-a','case-b'].map(case_id=>({case_id,inputs:binding.inputs}))};
-      const batchRun=await tools.runPrefix({prefix,inputDirectory:inputs,inputsManifest:new File([JSON.stringify(batchBinding)],'inputs.json')});
+      const batchRun=await tools.runPrefix({prefix,sessionMode:'nodes',inputDirectory:inputs,inputsManifest:new File([JSON.stringify(batchBinding)],'inputs.json')});
       const batchDirectory=await batchRun.directory.getDirectoryHandle('run');
       const batchReport=JSON.parse(await(await(await batchDirectory.getFileHandle('run_manifest.json')).getFile()).text());
+      const batchMeta=JSON.parse(await(await batchRun.manifest.getFile()).text());
+      if(batchMeta.runtimeMetrics.workspacePeakFiles>32)throw new Error('Sample workspace accumulated files');
       if(batchReport.count!==2||batchReport.samples.map(sample=>sample.case_id).join(',')!=='case-a,case-b')throw new Error('Batch sample coverage differs');
       for(const record of batchReport.samples) {
         const current=await(await batchDirectory.getDirectoryHandle('cases')).getDirectoryHandle(record.case_id);

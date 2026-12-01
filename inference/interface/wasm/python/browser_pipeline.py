@@ -36,7 +36,7 @@ def relative_path(root, name):
     return result
 
 
-def validate_sources(source_directory, model_path, inputs_manifest):
+def validate_sources(source_directory, model_path, inputs_manifest, *, scan_csv=True):
     """Check references before ONNX checker/load can follow external data."""
     model_path = relative_path(source_directory, model_path)
     model = model_metadata(model_path)
@@ -52,14 +52,12 @@ def validate_sources(source_directory, model_path, inputs_manifest):
         if tensor.data_location == onnx.TensorProto.EXTERNAL:
             location = onnx.external_data_helper.ExternalDataInfo(tensor).location
             relative_path(model_path.parent, location)
-    manifest = validate_inputs(source_directory, inputs_manifest)
+    manifest = validate_inputs(source_directory, inputs_manifest, scan_csv=scan_csv)
     return model_path, manifest
 
 
-def validate_inputs(source_directory, inputs_manifest):
-    """Apply the same allocation and CSV gates to initial and subsequent samples."""
-    from onnx_split_contract import validate_csv
-
+def validate_inputs(source_directory, inputs_manifest, *, scan_csv=True):
+    """Check input metadata and allocation bounds, optionally scanning CSV values."""
     manifest = inputs_manifest if isinstance(inputs_manifest, dict) else json.loads(Path(inputs_manifest).read_text())
     if manifest.get('model_kind', 'standard') not in ('standard', 'bert', 'vit'):
         raise ValueError('Unknown ONNX execution semantics')
@@ -74,7 +72,10 @@ def validate_inputs(source_directory, inputs_manifest):
             raise ValueError('Browser inputs require complete, unambiguous axes')
         if any(not isinstance(axis, str) or not axis for axis in axes):
             raise ValueError('Browser inputs require named axes')
-        validate_csv(relative_path(source_directory, entry['csv']), entry.get('dtype', 'float64'), math.prod(shape))
+        if scan_csv:
+            from onnx_split_contract import validate_csv
+
+            validate_csv(relative_path(source_directory, entry['csv']), entry.get('dtype', 'float64'), math.prod(shape))
     return manifest
 
 
@@ -183,10 +184,10 @@ def export_prefix(split_manifest, output_directory):
     if not split['models']['prefix']:
         raise ValueError('This split has no prefix to export')
     output_directory = Path(output_directory)
-    model_path = externalize(
-        relative_path(split_manifest.parent, split['models']['prefix']), output_directory / 'model.onnx'
-    )
-    model = onnx.load(model_path, load_external_data=False)
+    source = relative_path(split_manifest.parent, split['models']['prefix'])
+    output_directory.mkdir(parents=True, exist_ok=True)
+    model_path = output_directory / 'model.onnx'
+    model = model_metadata(source)
     model_kind = split.get('model_kind', 'standard')
     if model_kind == 'standard':
         model = expand_polynomials(model)
@@ -210,11 +211,9 @@ def export_prefix(split_manifest, output_directory):
         if route['name'] not in {v.name for v in model.graph.output}:
             model.graph.output.append(value)
     del model.metadata_props[:]
-    onnx.save_model(model, str(model_path))
-    # Repack newly introduced constants as well, keeping all weight I/O bounded.
-    compact = externalize(model_path, output_directory / 'compact.onnx')
-    model_path.unlink()
-    (output_directory / 'model.onnx.data').unlink()
+    # Pack original ranges and newly introduced constants in one bounded pass,
+    # resolving references against the original graph's directory.
+    compact = externalize(source, output_directory / 'compact.onnx', model=model)
     compact.rename(model_path)
     # externalize names the data file after the graph; preserve that reference.
     onnx.checker.check_model(str(model_path))
@@ -247,7 +246,9 @@ def export_prefix(split_manifest, output_directory):
     (output_directory / 'prefix.json').write_text(json.dumps(specification, indent=2) + '\n')
 
 
-async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest, output_directory, ort_run):
+async def run_exported_prefix(
+    prefix_manifest, inputs_directory, inputs_manifest, output_directory, ort_run, sample_io=None, session_mode='nodes'
+):
     """Run an independent prefix for one or more samples, serially.
 
     The legacy ``{"inputs": [...]}`` shape remains accepted for one sample.
@@ -259,6 +260,18 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
     import shutil
     import time
 
+    pipeline_started = time.perf_counter()
+    timings = dict(
+        modelPreparationMs=0,
+        inputStagingMs=0,
+        inputLoadMs=0,
+        inputDetails={},
+        ortInputWriteMs=0,
+        ortBridgeMs=0,
+        ortResultReadMs=0,
+        outputBuildMs=0,
+        samplePersistenceMs=0,
+    )
     prefix_manifest, output_directory = Path(prefix_manifest), Path(output_directory)
     spec = json.loads(prefix_manifest.read_text())
     if spec.get('schema') != 'latti-ai.onnx-prefix.v1' or spec.get('model_kind') not in ('standard', 'bert', 'vit'):
@@ -278,6 +291,25 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
     if storage > 384 * 1024**2:
         raise ValueError('Prefix weights exceed the browser storage budget')
     expected = {entry['name']: entry for entry in spec['inputs']}
+    # Small standard prefixes can retain one ORT session. Larger prefixes keep
+    # the established per-node, on-demand weight path and its allocation gates.
+    session_model = session_mode != 'nodes' and spec['model_kind'] == 'standard' and storage <= 64 * 1024**2
+    if session_model:
+        inferred = onnx.shape_inference.infer_shapes(model)
+        tensor_bytes = []
+        for value in list(inferred.graph.input) + list(inferred.graph.output) + list(inferred.graph.value_info):
+            tensor = value.type.tensor_type
+            if not tensor.HasField('shape') or any(not d.HasField('dim_value') for d in tensor.shape.dim):
+                session_model = False
+                break
+            tensor_bytes.append(
+                math.prod(d.dim_value for d in tensor.shape.dim)
+                * np.dtype(onnx.helper.tensor_dtype_to_np_dtype(tensor.elem_type)).itemsize
+            )
+        session_model = (
+            session_model and max(tensor_bytes, default=0) <= 32 * 1024**2 and sum(tensor_bytes) <= 2 * 1024**3
+        )
+        del inferred
     raw = json.loads(Path(inputs_manifest).read_text())
     batch = 'samples' in raw
     samples = raw.get('samples')
@@ -292,6 +324,7 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
     metrics = dict(reads=0, bytes=0, largestTensorBytes=0)
     records = []
     seen = set()
+    timings['modelPreparationMs'] = (time.perf_counter() - pipeline_started) * 1000
     for sample_index, sample_input in enumerate(samples):
         started = time.perf_counter()
         case_id = sample_input.get('case_id', f'sample-{sample_index}')
@@ -314,10 +347,23 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
             if entry.get('shape') != declared['shape'] or entry.get('axes') != declared['axes']:
                 raise ValueError('Prefix input shape/axes differ')
             relative_path(inputs_directory, entry['csv'])
-        # Validate this sample's CSVs with the same allocation gates as the
-        # single-sample path, without loading any other sample.
-        validate_inputs(inputs_directory, {'inputs': entries, 'model_kind': spec['model_kind']})
-        feeds, _ = load_inputs(model, entries, Path(inputs_directory), spec['model_kind'])
+        if sample_io is not None:
+            stage_started = time.perf_counter()
+            await sample_io('load', json.dumps(entries))
+            timings['inputStagingMs'] += (time.perf_counter() - stage_started) * 1000
+        # Parse each current-sample CSV once and check the loaded array.
+        # Prefix does not use the input-hash metadata.
+        stage_started = time.perf_counter()
+        validate_inputs(inputs_directory, {'inputs': entries, 'model_kind': spec['model_kind']}, scan_csv=False)
+        feeds, _ = load_inputs(
+            model,
+            entries,
+            Path(inputs_directory),
+            spec['model_kind'],
+            timings=timings['inputDetails'],
+            include_metadata=False,
+        )
+        timings['inputLoadMs'] += (time.perf_counter() - stage_started) * 1000
         request = dict(
             model=model,
             feeds=feeds,
@@ -328,11 +374,46 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
             weight_metrics=metrics,
         )
         temporary = output_directory.parent / f'ort-prefix-{sample_index}'
-        values = await (
-            run_transformer_request(request, temporary, ort_run)
-            if spec['model_kind'] in ('bert', 'vit')
-            else run_standard_request(request, temporary, ort_run)
-        )
+        if session_model:
+            stage_started = time.perf_counter()
+            temporary.mkdir(parents=True)
+            feed_files = []
+            for index, (name, array) in enumerate(feeds.items()):
+                path = temporary / f'input-{index}.bin'
+                np.ascontiguousarray(array).tofile(path)
+                feed_files.append(dict(name=name, file=str(path), dtype=str(array.dtype), shape=list(array.shape)))
+            locations = sorted(
+                {
+                    onnx.external_data_helper.ExternalDataInfo(t).location
+                    for t in onnx.external_data_helper._get_all_tensors(model)
+                    if t.data_location == onnx.TensorProto.EXTERNAL
+                }
+            )
+            metadata = dict(
+                stage='prefix-session',
+                model=str(model_path),
+                reuseSession=True,
+                externalData=[dict(path=name, file=str(relative_path(model_path.parent, name))) for name in locations],
+                feeds=feed_files,
+                outputs=request['outputs'],
+                directory=str(temporary),
+            )
+            timings['ortInputWriteMs'] += (time.perf_counter() - stage_started) * 1000
+            stage_started = time.perf_counter()
+            response = await ort_run(json.dumps(metadata))
+            timings['ortBridgeMs'] += (time.perf_counter() - stage_started) * 1000
+            stage_started = time.perf_counter()
+            values = read_ort_result(temporary, response)
+            timings['ortResultReadMs'] += (time.perf_counter() - stage_started) * 1000
+        else:
+            stage_started = time.perf_counter()
+            values = await (
+                run_transformer_request(request, temporary, ort_run)
+                if spec['model_kind'] in ('bert', 'vit')
+                else run_standard_request(request, temporary, ort_run)
+            )
+            timings['ortBridgeMs'] += (time.perf_counter() - stage_started) * 1000
+        stage_started = time.perf_counter()
         shutil.rmtree(temporary, ignore_errors=True)
         case_directory = cases_directory / case_id if batch else output_directory
         case_directory.mkdir(exist_ok=True)
@@ -361,19 +442,33 @@ async def run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest
             }
         )
         del feeds, values, request
+        timings['outputBuildMs'] += (time.perf_counter() - stage_started) * 1000
+        if sample_io is not None:
+            # The browser streams this case to its final OPFS artifact before
+            # deleting Python files, returning their bounded workspace slots.
+            stage_started = time.perf_counter()
+            await sample_io('persist', str(case_directory))
+            shutil.rmtree(case_directory)
+            timings['samplePersistenceMs'] += (time.perf_counter() - stage_started) * 1000
+    output_directory.mkdir(parents=True, exist_ok=True)
     binding = dict(
         schema='latti-ai.prefix-run.v2',
         split_manifest_sha256=spec['splitManifestSHA256'],
         prefix_manifest_sha256=file_hash(prefix_manifest),
         samples=records,
         count=len(records),
-        weightLoading='on_demand',
+        weightLoading='bounded_session' if session_model else 'on_demand',
         weightReads=metrics,
     )
     (output_directory / 'batch_manifest.json').write_text(json.dumps(binding, indent=2) + '\n')
     if not batch:
         binding.update(sample_manifest=records[0]['manifest'], sample_manifest_sha256=records[0]['manifest_sha256'])
     (output_directory / 'run_manifest.json').write_text(json.dumps(binding, indent=2) + '\n')
+    timings['totalMs'] = (time.perf_counter() - pipeline_started) * 1000
+    timings['otherMs'] = timings['totalMs'] - sum(
+        value for name, value in timings.items() if name.endswith('Ms') and name != 'totalMs'
+    )
+    return json.dumps(timings)
 
 
 def _read_weight(request, tensor):
@@ -659,7 +754,7 @@ def begin_split(
     """Persist private job state before the owner replaces this Worker."""
     from onnx_split_contract import file_hash
 
-    source, manifest = validate_sources(source_directory, model_path, inputs_manifest)
+    source, manifest = validate_sources(source_directory, model_path, inputs_manifest, scan_csv=False)
     state_directory = Path(state_directory)
     if not isinstance(ratio, str):
         raise ValueError('Split ratio must be a decimal string')
@@ -674,7 +769,12 @@ def begin_split(
             path = relative_path(source.parent, name)
             if path not in paths:
                 paths.append(path)
+    feeds, entries = load_inputs(
+        model, manifest['inputs'], Path(source_directory), manifest.get('model_kind', 'standard')
+    )
+    np.savez(state_directory / 'split-inputs.npz', **feeds)
     state = dict(
+        prepared_entries=entries,
         source_directory=str(source_directory),
         model_path=str(source),
         inputs_manifest=str(inputs_manifest),
@@ -693,7 +793,9 @@ async def split_step(state_directory, ort_run):
 
     state_directory = Path(state_directory)
     state = json.loads((state_directory / 'step-state.json').read_text())
-    manifest = validate_inputs(state['source_directory'], state['inputs_manifest'])
+    manifest = json.loads(Path(state['inputs_manifest']).read_text())
+    with np.load(state_directory / 'split-inputs.npz', allow_pickle=False) as archive:
+        feeds = {name: archive[name] for name in archive.files}
     checkpoint = state_directory / 'checkpoints'
     checkpoint.mkdir(exist_ok=True)
     steps = prepare_steps(
@@ -707,6 +809,7 @@ async def split_step(state_directory, ort_run):
         working_model=state['working_model'],
         checkpoints=checkpoint,
         source_files=state['source_files'],
+        prepared_inputs=(feeds, state['prepared_entries']),
     )
     result = None
     try:
@@ -716,6 +819,7 @@ async def split_step(state_directory, ort_run):
             except StopIteration as completed:
                 shutil.rmtree(checkpoint)
                 (state_directory / 'step-state.json').unlink()
+                (state_directory / 'split-inputs.npz').unlink()
                 return json.dumps({'complete': True})
             stage = request['stage']
             marker = checkpoint / (stage + '.json')

@@ -12,5 +12,6 @@ rm -f dist/wasm_exec.js
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" dist/wasm_exec.js
 cp src/index.js src/worker.js src/model.js src/model-worker.js src/parameter-model.js src/python-workspace.js src/runner-output.js src/csv.js src/zip.js src/index.d.ts src/build-info.js src/io.js src/file-writer.js src/parameter-crypto-worker.js src/parameter-pool.js src/setup-key-worker.js src/setup-key-pool.js src/default-profile.json dist/
 cp src/example.html dist/
+cp src/prefix-session.js dist/
 node --input-type=module -e 'import {cp,rm} from "node:fs/promises"; await rm("dist/tasks",{recursive:true,force:true}); await cp("src/tasks","dist/tasks",{recursive:true,filter:p=>!p.split("/").includes("__pycache__")});'
 node build-manifest.mjs

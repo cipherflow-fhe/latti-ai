@@ -98,19 +98,20 @@ FileSystemFileHandle.prototype.createSyncAccessHandle=async function(...args){
   await assertEmpty(outputDirectory);await assertEmpty(await opfs.getDirectoryHandle('latti-python-workspaces'));return error.code;
  }));
  await harness.page.unroute('**/model-worker.js');
- await check('cancel after persisted graph extraction',()=>harness.page.evaluate(async()=>{
+ for(const workerStages of [2,'isolated'])await check('cancel split stage '+workerStages,()=>harness.page.evaluate(async workerStages=>{
   let cancellation;const outputDirectory=await opfs.getDirectoryHandle('split-stage-cancel-output',{create:true});
-  const tools=await api.openBrowserModelTools({onProgress:p=>{if(p.phase==='checkpoint-extract')cancellation=tools.cancel(p.requestId);}});let error;
-  try{await tools.prepareSplit({source,ratio:'0.5',outputDirectory});}catch(value){error=value;}finally{await tools.close();}
+  const target=workerStages===2?'checkpoint-observe':'checkpoint-extract';
+  const tools=await api.openBrowserModelTools({onProgress:p=>{if(p.phase===target)cancellation=tools.cancel(p.requestId);}});let error;
+  try{await tools.prepareSplit({source,ratio:'0.5',workerStages,outputDirectory});}catch(value){error=value;}finally{await tools.close();}
   if(error?.code!=='CANCELLED'||!(await cancellation)?.accepted)throw new Error('Stage cancellation failed: '+error?.message);
   await assertEmpty(outputDirectory);return error.code;
- }));
+ },workerStages));
  await harness.page.route('**/model-worker.js',route=>route.fulfill({contentType:'text/javascript',body:modelWorker+`
 const originalCheckpointWritable=FileSystemFileHandle.prototype.createWritable;
 FileSystemFileHandle.prototype.createWritable=function(...args){if(this.name==='workspace.json')throw new DOMException('injected checkpoint quota','QuotaExceededError');return originalCheckpointWritable.apply(this,args);};`}));
  await check('checkpoint quota cleans persisted state',()=>harness.page.evaluate(async()=>{
   const outputDirectory=await opfs.getDirectoryHandle('checkpoint-fault-output',{create:true}),tools=await api.openBrowserModelTools();let error;
-  try{await tools.prepareSplit({source,ratio:'0.5',outputDirectory});}catch(value){error=value;}finally{await tools.close();}
+  try{await tools.prepareSplit({source,ratio:'0.5',workerStages:2,outputDirectory});}catch(value){error=value;}finally{await tools.close();}
   if(!/injected checkpoint quota/.test(error?.message))throw new Error('Checkpoint error missing: '+error?.message);
   await assertEmpty(outputDirectory);return error.message;
  }));

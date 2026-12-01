@@ -8,6 +8,7 @@ import copy
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import math
 import shutil
 from pathlib import Path
 import tempfile
@@ -160,7 +161,7 @@ def split_graph(model, ratio_text):
     )
 
 
-def load_inputs(model, entries, base_dir, model_kind='standard'):
+def load_inputs(model, entries, base_dir, model_kind='standard', *, timings=None, include_metadata=True):
     if len(entries) != len({entry['name'] for entry in entries}):
         raise ValueError('Duplicate input binding')
     entries = {entry['name']: dict(entry) for entry in entries}
@@ -202,11 +203,23 @@ def load_inputs(model, entries, base_dir, model_kind='standard'):
         if dtype.kind not in 'fiub':
             raise ValueError(f'Unsupported CSV dtype: {dtype}')
         path = (base_dir / entry['csv']).resolve()
+        started = time.perf_counter() if timings is not None else 0
         array = np.loadtxt(path, delimiter=',', dtype=dtype, ndmin=1)
-        if array.size != int(np.prod(shape)) or not np.isfinite(array).all():
+        if timings is not None:
+            timings['csvParseMs'] = timings.get('csvParseMs', 0) + (time.perf_counter() - started) * 1000
+            started = time.perf_counter()
+        if array.size != math.prod(shape) or not np.isfinite(array).all():
             raise ValueError(f'CSV shape/count or finite-value check failed: {value.name}')
         feeds[value.name] = array.reshape(shape)
-        entry.update(csv=str(path), sha256=sha256(path), shape=shape, dtype=str(dtype), order='C')
+        if timings is not None:
+            timings['arrayCheckMs'] = timings.get('arrayCheckMs', 0) + (time.perf_counter() - started) * 1000
+            started = time.perf_counter()
+        if include_metadata:
+            entry.update(csv=str(path), sha256=sha256(path), shape=shape, dtype=str(dtype), order='C')
+            if timings is not None:
+                timings['inputHashMs'] = timings.get('inputHashMs', 0) + (time.perf_counter() - started) * 1000
+        elif timings is not None:
+            timings.setdefault('inputHashMs', 0)
     return feeds, entries
 
 
@@ -340,6 +353,7 @@ def prepare_steps(
     working_model=None,
     checkpoints=None,
     source_files=None,
+    prepared_inputs=None,
 ):
     """Yield inference requests; publish only after all returned arrays validate.
 
@@ -353,7 +367,11 @@ def prepare_steps(
     onnx.checker.check_model(str(graph_path))
     model = onnx.load(graph_path, load_external_data=working_model is None)
     plan = split_graph(model, ratio_text)
-    feeds, entries = load_inputs(model, entries, Path(base_dir or '.').resolve(), model_kind)
+    feeds, entries = (
+        prepared_inputs
+        if prepared_inputs is not None
+        else load_inputs(model, entries, Path(base_dir or '.').resolve(), model_kind)
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / 'split_manifest.json'
     if manifest_path.exists():

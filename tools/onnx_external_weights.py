@@ -186,13 +186,20 @@ def model_metadata(source):
         return onnx.ModelProto.FromString(_rewrite(stream, source.stat().st_size, 'model', source))
 
 
-def externalize(source, destination):
+def externalize(source, destination, *, model=None):
     """Preserve the source; stream weights into one job-local OPFS data file."""
     source, destination = Path(source), Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     location = destination.name + '.data'
-    with source.open('rb') as stream, (destination.parent / location).open('wb') as weights:
-        graph = _rewrite(stream, source.stat().st_size, 'model', source, weights, location)
+    import io
+
+    # An edited metadata-only model still resolves original weight references
+    # against source.parent; do not rebase them through unsafe parent paths.
+    stream = source.open('rb') if model is None else io.BytesIO(model.SerializeToString())
+    with stream, (destination.parent / location).open('wb') as weights:
+        size = stream.seek(0, 2)
+        stream.seek(0)
+        graph = _rewrite(stream, size, 'model', source, weights, location)
     destination.write_bytes(graph)
     onnx.checker.check_model(str(destination))
     return destination

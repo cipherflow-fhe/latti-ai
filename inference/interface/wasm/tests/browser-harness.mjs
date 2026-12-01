@@ -28,7 +28,7 @@ export async function browserHarness(artifacts,mounts={}) {
   });
   await new Promise(resolve=>server.listen(Number(process.env.LATTI_BROWSER_PORT||0),'127.0.0.1',resolve));
   const context=await chromium.launchPersistentContext(path.join(artifacts,'browser-profile'),{
-    ...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{}),headless:true,args:['--no-sandbox'],
+    ...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{}),headless:process.env.LATTI_CHROME_HEADLESS!=='0',args:['--no-sandbox',...JSON.parse(process.env.LATTI_CHROME_ARGS||'[]')],
   });
   const page=await context.newPage();
   await page.addInitScript(()=>{

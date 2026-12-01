@@ -19,7 +19,7 @@ test('model operations serialize; cancellation rebuilds the Worker and settles o
     const first=tools.prepareSplit({outputDirectory:directory});
     const rejected=assert.rejects(first,error=>error.code==='CANCELLED');
     const second=tools.compileHighLevel({outputDirectory:directory});
-    await tick();assert.equal(workers.length,1);
+    await tick();assert.equal(workers.length,1);assert.equal(workers[0].message.workerStages,1);
     assert.deepEqual(await tools.cancel(999),{accepted:false});
     assert.deepEqual(await tools.cancel(),{accepted:true});await rejected;await tick();
     assert.equal(workers[0].terminated,true);assert.equal(workers.length,2);
@@ -56,10 +56,14 @@ test('persisted model stages replace Workers without completing the public reque
   const tick=()=>new Promise(resolve=>setImmediate(resolve));
   try {
     const tools=await openBrowserModelTools();let settled=false;
-    const pending=tools.prepareSplit({outputDirectory:directory}).then(value=>{settled=true;return value;});
-    await tick();workers[0].send('checkpoint',{metrics:{phase:'observe',pyodideMemoryBytes:100}});
+    await assert.rejects(tools.prepareSplit({outputDirectory:directory,workerStages:3}),/workerStages/);
+    assert.equal(workers.length,0);
+    const pending=tools.prepareSplit({outputDirectory:directory,workerStages:2}).then(value=>{settled=true;return value;});
+    await tick();assert.equal(workers[0].message.workerStages,2);
+    workers[0].send('checkpoint',{metrics:{phase:'observe',pyodideMemoryBytes:100}});
     await tick();assert.equal(settled,false);assert.equal(workers[0].terminated,true);
     assert.equal(workers[1].message.resume,true);
+    assert.equal(workers[1].message.workerStages,2);
     assert.equal(workers[1].message.jobId,workers[0].message.jobId);
     assert.equal(workers[1].message.stageMetrics[0].phase,'observe');
     workers[0].send('result','stale');await tick();assert.equal(settled,false);

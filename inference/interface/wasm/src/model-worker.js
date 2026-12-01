@@ -1,18 +1,23 @@
 import {BUILD_INFO} from './build-info.js';
 import {fileOf,writeFile} from './io.js';
 import {mountPythonWorkspace} from './python-workspace.js';
+import {openPrefixSession} from './prefix-session.js';
 
 const resources=new URL('./model/',import.meta.url);
 const CHUNK=1024*1024;
-let python,ort,lock,operation,phase,workspace;
+let python,ort,lock,operation,phase,workspace,prefixSession;
 let runtime='pyodide',largestTensorBytes=0;
+const prefixTime=(name,started)=>{
+  if(operation.prefixTimings)operation.prefixTimings[name]=(operation.prefixTimings[name]||0)+performance.now()-started;
+};
 const memories=[];
 const NativeMemory=WebAssembly.Memory;
 WebAssembly.Memory=new Proxy(NativeMemory,{construct(target,args){
   const memory=Reflect.construct(target,args);memories.push({runtime,memory});return memory;
 }});
 const currentMetrics=()=>({pyodideMemoryBytes:python?python._module.HEAPU8.buffer.byteLength:0,
-  ortMemoryBytes:Math.max(0,...memories.filter(entry=>entry.runtime==='ort').map(entry=>entry.memory.buffer.byteLength)),largestTensorBytes});
+  ortMemoryBytes:Math.max(0,...memories.filter(entry=>entry.runtime==='ort').map(entry=>entry.memory.buffer.byteLength)),largestTensorBytes,
+  workspacePeakFiles:workspace?.metrics.peakActiveFiles||0});
 const runtimeMetrics=()=>{
   const current=currentMetrics(),stages=operation.stageMetrics||[];
   return {...Object.fromEntries(Object.keys(current).map(key=>[key,Math.max(current[key],...stages.map(s=>s[key]||0))])),
@@ -53,17 +58,23 @@ async function initialize() {
   progress('dependencies');
   lock=await(await fetch(new URL('resources.json',resources))).json();
   const {loadPyodide}=await import(new URL('pyodide/pyodide.mjs',resources));
+  let started=performance.now();
   python=await loadPyodide({indexURL:new URL('pyodide/',resources).href,
     lockFileURL:new URL('pyodide/python-lock.json',resources).href});
+  prefixTime('pyodideLoadMs',started);started=performance.now();
   await python.loadPackage(Object.keys(lock.pythonLock.packages));
+  prefixTime('pythonPackagesMs',started);started=performance.now();
   const sources=await(await fetch(new URL('sources.json',resources))).json();
   for(const [name,metadata]of Object.entries(sources)) {
     const bytes=await fetchVerified('python/'+relative(name),metadata),destination='/latti/repo/'+name;
     python.FS.mkdirTree(destination.slice(0,destination.lastIndexOf('/')));python.FS.writeFile(destination,bytes);
   }
+  prefixTime('pythonSourcesMs',started);started=performance.now();
   await python.runPythonAsync("import sys, json\nfrom pathlib import Path\nsys.path.insert(0, '/latti/repo')\nfrom inference.interface.wasm.python import browser_pipeline as pipeline\n");
+  prefixTime('pythonImportMs',started);started=performance.now();
   ort=await import(new URL('ort/ort.wasm.min.mjs',resources));
   ort.env.wasm.wasmPaths=new URL('ort/',resources).href;ort.env.wasm.numThreads=1;
+  prefixTime('ortModuleMs',started);
 }
 async function copyIn(file,path) {
   file=await fileOf(file);
@@ -130,8 +141,10 @@ async function importArtifact(artifact,kind) {
     if(!streamedGraph)total+=file.size;
     if((!streamedGraph&&file.size>512*1024*1024)||total>2*1024*1024*1024)throw new Error('Model artifact exceeds the browser memory profile');
     if(file.size!==metadata.bytes)throw new Error(`Artifact hash mismatch: ${name}`);
-    await copyIn(file,manifest.virtualRoot+'/'+name);
+    let started=performance.now();await copyIn(file,manifest.virtualRoot+'/'+name);
+    prefixTime('artifactCopyMs',started);started=performance.now();
     if(await hashIn(manifest.virtualRoot+'/'+name)!==metadata.sha256)throw new Error(`Artifact hash mismatch: ${name}`);
+    prefixTime('artifactHashMs',started);
   }
   return manifest;
 }
@@ -144,21 +157,40 @@ async function ortRun(text) {
   runtime='ort';
   let session,result;const feeds={};
   try {
-    let model=python.FS.readFile(request.model);
-    const externalData=request.externalData.map(entry=>({path:entry.path,data:python.FS.readFile(entry.file)}));
+    let model,externalData=[];
+    if(!request.reuseSession||!prefixSession){
+      const started=performance.now();
+      model=python.FS.readFile(request.model);
+      externalData=request.externalData.map(entry=>({path:entry.path,data:python.FS.readFile(entry.file)}));
+      prefixTime('ortModelReadMs',started);
+    }
     // Extended MatmulTransposeFusion emits a float-only FusedMatMul kernel in
     // this ORT Web build. Keep standard float64 kernels for transformer feeds.
-    session=await ort.InferenceSession.create(model,{executionProviders:['wasm'],externalData,
+    let runtimeORT=ort;
+    if(request.reuseSession){
+      const started=performance.now();
+      if(!prefixSession)prefixSession=await openPrefixSession({model,externalData,executionProvider:operation.executionProvider??'auto',
+        hasFloat64:request.feeds.some(feed=>feed.dtype==='float64'),loadORT:async backend=>{
+          if(backend==='wasm')return ort;
+          const module=await import(new URL('ort/ort.webgpu.min.mjs',resources));
+          module.env.wasm.wasmPaths=new URL('ort/',resources).href;module.env.wasm.numThreads=1;return module;
+        }});
+      prefixTime('ortSessionOpenMs',started);
+      runtimeORT=prefixSession.runtime;
+    }else session=await ort.InferenceSession.create(model,{executionProviders:['wasm'],externalData,
       ...(request.feeds.some(feed=>feed.dtype==='float64')?{graphOptimizationLevel:'basic'}:{})});
     // Sessions own parsed models. Drop JS initialization buffers before feeds.
     model=null;externalData.length=0;
+    let started=performance.now();
     for(const entry of request.feeds) {
       const type=types[entry.dtype];if(!type)throw new Error(`Unsupported ORT input dtype: ${entry.dtype}`);
       const bytes=python.FS.readFile(entry.file);
       largestTensorBytes=Math.max(largestTensorBytes,bytes.byteLength);
-      feeds[entry.name]=new ort.Tensor(type[0],new type[1](bytes.buffer,bytes.byteOffset,bytes.byteLength/type[1].BYTES_PER_ELEMENT),entry.shape);
+      feeds[entry.name]=new runtimeORT.Tensor(type[0],new type[1](bytes.buffer,bytes.byteOffset,bytes.byteLength/type[1].BYTES_PER_ELEMENT),entry.shape);
     }
-    result=await session.run(feeds,request.outputs||undefined);const outputs=[];
+    prefixTime('ortFeedReadMs',started);
+    result=request.reuseSession?await prefixSession.run(feeds,request.outputs||undefined):await session.run(feeds,request.outputs||undefined);const outputs=[];
+    started=performance.now();
     for(const [index,[name,tensor]]of Object.entries(result).entries()) {
       const file=`output-${index}.bin`;
       largestTensorBytes=Math.max(largestTensorBytes,tensor.data.byteLength);
@@ -166,6 +198,7 @@ async function ortRun(text) {
       outputs.push({name,file,shape:tensor.dims,dtype:tensor.type==='bool'?'bool':tensor.type});
       tensor.dispose();delete result[name];
     }
+    prefixTime('ortOutputWriteMs',started);
     return JSON.stringify({outputs});
   }finally{
     for(const tensor of Object.values(result||{}))tensor.dispose();
@@ -173,16 +206,21 @@ async function ortRun(text) {
     await session?.release();runtime='pyodide';
   }
 }
-async function exportArtifact(root,kind,entry,extra={},directory=root) {
+async function exportArtifact(root,kind,entry,extra={},directory=root,persistedFiles={}) {
+  const started=performance.now();
   progress('persist');
   workspace.flush();
   const names=JSON.parse(await withGlobals({artifact_root:root,export_directory:directory},`
 json.dumps(sorted(str(p.relative_to(artifact_root)) for p in Path(export_directory).rglob('*') if p.is_file()))
 `));
-  const files={};
+  const files={...persistedFiles};
   for(const name of names) {
     const path=root+'/'+name,file=await fileAt(operation.outputDirectory,name,true);
     const bytes=await copyOut(path,file);files[name]={bytes,sha256:await hashIn(path)};
+  }
+  if(extra.prefixTimings){
+    prefixTime('finalExportMs',started);
+    extra.prefixTimings.workerBeforeCommitMs=performance.now()-operation.started;
   }
   const manifest={schema:'latti-ai.browser-model-artifact.v1',build:BUILD_INFO.build,kind,
     virtualRoot:root,entry,files,runtimeMetrics:runtimeMetrics(),...extra};
@@ -192,8 +230,12 @@ json.dumps(sorted(str(p.relative_to(artifact_root)) for p in Path(export_directo
 }
 async function execute(message) {
   operation={...message,started:performance.now()};
+  if(message.type==='runPrefix')operation.prefixTimings={};
+  let started=performance.now();
   await initialize();
+  prefixTime('initializeMs',started);started=performance.now();
   workspace ||= await mountPythonWorkspace(python.FS,message.jobId);
+  prefixTime('workspaceMountMs',started);
   if(message.type==='parameterValue') {
     await withGlobals({argument:message.argument,flat_index:message.flatIndex},
       "parameter_materializer.values(argument, flat_index).tofile('/tmp/parameter-values.bin')");
@@ -243,11 +285,15 @@ json.dumps(graph)
       await withGlobals({state_root:root,source_root:source.directory,model_name:source.modelPath,input_manifest:source.manifest,
         split_output:root+'/split',ratio:message.ratio},
         'pipeline.begin_split(state_root, source_root, model_name, input_manifest, split_output, ratio)');
-      return checkpoint('externalize');
+      if(message.workerStages==='isolated')return checkpoint('externalize');
     }
     progress('split-resume');
-    const step=JSON.parse(await withGlobals({state_root:root,ort_run:ortRun},'await pipeline.split_step(state_root, ort_run)'));
-    if(!step.complete)return checkpoint(step.phase);
+    for(;;) {
+      const step=JSON.parse(await withGlobals({state_root:root,ort_run:ortRun},'await pipeline.split_step(state_root, ort_run)'));
+      if(step.complete)break;
+      if(message.workerStages==='isolated'||message.workerStages===2&&step.phase==='observe')return checkpoint(step.phase);
+      progress('split-completed-'+step.phase);
+    }
     const sourceModel=JSON.parse(python.FS.readFile(root+'/split/split_manifest.json',{encoding:'utf8'})).source.path.slice(root.length+1);
     return exportArtifact(root,'split','split/split_manifest.json',{sourceModel});
   }
@@ -286,15 +332,19 @@ json.dumps(graph)
     return exportArtifact(root,'prefix','prefix.json');
   }
   if(message.type==='runPrefix') {
+    if(!['auto','webgpu','wasm'].includes(message.executionProvider??'auto')||!['auto','nodes'].includes(message.sessionMode??'auto'))throw new Error('Invalid prefix execution options');
     if(message.split||!message.prefix)throw new Error('runPrefix requires an independent prefix artifact, not a split');
+    let started=performance.now();
     const manifest=await importArtifact(message.prefix,'prefix');
+    prefixTime('artifactImportMs',started);started=performance.now();
     const inputDirectory=root+'/inputs';
     if((await fileOf(message.inputsManifest)).size>1024*1024)throw new Error('Run input manifest exceeds metadata budget');
     await copyIn(message.inputsManifest,inputDirectory+'/inputs.json');
     const inputs=JSON.parse(python.FS.readFile(inputDirectory+'/inputs.json',{encoding:'utf8'}));
     const samples=inputs.samples||[{inputs:inputs.inputs}];
     if(!Array.isArray(samples)||!samples.length)throw new Error('Prefix input manifest is empty');
-    const copied=new Set();
+    // Preflight all names and sizes, then stage only the active sample. File
+    // contents and output files must not consume one workspace slot per case.
     for(const sample of samples) {
       if(!Array.isArray(sample.inputs)||!sample.inputs.length)throw new Error('Invalid prefix input manifest');
       let sampleBytes=0;
@@ -302,16 +352,41 @@ json.dumps(graph)
         if(!entry||typeof entry.csv!=='string')throw new Error('Invalid prefix input manifest entry');
         const file=await(await fileAt(message.inputDirectory,relative(entry.csv))).getFile();sampleBytes+=file.size;
         if(sampleBytes>128*1024*1024)throw new Error('Sample files exceed the validated 128 MiB browser profile');
-        if(copied.has(entry.csv))continue;
-        copied.add(entry.csv);
-        await copyIn(file,inputDirectory+'/'+relative(entry.csv));
       }
     }
+    prefixTime('inputPreflightMs',started);
+    const persistedFiles={};let activeInputs=[];
+    const sampleIO=async(action,text)=>{
+      if(action==='load'){
+        const entries=JSON.parse(text);activeInputs=[];
+        for(const entry of entries){
+          const name=relative(entry.csv),destination=inputDirectory+'/'+name;
+          if(activeInputs.includes(destination))continue;
+          await copyIn(await fileAt(message.inputDirectory,name),destination);activeInputs.push(destination);
+        }
+      }else if(action==='persist'){
+        const base=root+'/run';
+        if(text!==base&&!text.startsWith(base+'/'))throw new Error('Invalid prefix sample output');
+        const names=JSON.parse(await withGlobals({sample_directory:text},"json.dumps([str(p) for p in Path(sample_directory).rglob('*') if p.is_file()])"));
+        for(const path of names){
+          const name=relative(path.slice(root.length+1)),file=await fileAt(operation.outputDirectory,name,true);
+          const bytes=await copyOut(path,file);persistedFiles[name]={bytes,sha256:await hashIn(path)};
+        }
+        for(const path of activeInputs)python.FS.unlink(path);activeInputs=[];
+        progress('prefix-sample-persisted',{persistedFiles:Object.keys(persistedFiles).length,runtimeMetrics:currentMetrics()});
+      }else throw new Error('Invalid prefix sample I/O');
+    };
     progress('run-prefix');
-    await withGlobals({prefix_manifest:manifest.virtualRoot+'/'+manifest.entry,inputs_directory:inputDirectory,
-      inputs_manifest:inputDirectory+'/inputs.json',run_output:root+'/run',ort_run:ortRun},
-      'await pipeline.run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest, run_output, ort_run)');
-    return exportArtifact(root,'run','run/run_manifest.json',{},root+'/run');
+    let sessionMetrics;
+    try{
+      started=performance.now();
+      const timings=await withGlobals({prefix_manifest:manifest.virtualRoot+'/'+manifest.entry,inputs_directory:inputDirectory,
+        inputs_manifest:inputDirectory+'/inputs.json',run_output:root+'/run',ort_run:ortRun,sample_io:sampleIO,session_mode:message.sessionMode??'auto'},
+        'await pipeline.run_exported_prefix(prefix_manifest, inputs_directory, inputs_manifest, run_output, ort_run, sample_io, session_mode)');
+      prefixTime('pythonPipelineMs',started);operation.prefixTimings.python=JSON.parse(timings);
+      sessionMetrics=prefixSession?.metrics;
+    }finally{const started=performance.now();await prefixSession?.close();prefixSession=undefined;prefixTime('sessionCloseMs',started);}
+    return exportArtifact(root,'run','run/run_manifest.json',{prefixExecution:sessionMetrics||{backend:'wasm',mode:'nodes'},prefixTimings:operation.prefixTimings},root+'/run',persistedFiles);
   }
   if(message.type==='generateLowLevel') {
     const manifest=await importArtifact(message.task,'task');
