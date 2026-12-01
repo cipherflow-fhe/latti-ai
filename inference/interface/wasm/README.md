@@ -26,9 +26,9 @@
 | 接口 | 用途 |
 | --- | --- |
 | `openBrowserModelTools()` | 创建模型工具，支持进度回调与超时设置。 |
-| `prepareSplit({source, ratio})` | 从 ONNX 和具名 CSV 切分模型；`ratio: '0'` 不生成 prefix，suffix 保留完整原始 ONNX。 |
+| `prepareSplit({source, ratio, workerStages?})` | 从 ONNX 和具名 CSV 切分模型；默认单 Worker，`workerStages:2` 在观察推理后重建，`'isolated'` 保留逐 checkpoint 隔离。`ratio: '0'` 不生成 prefix，suffix 保留完整原始 ONNX。 |
 | `exportPrefix({split, outputDirectory?})` | 从已验证的 split 流式导出独立 prefix 图、必要权重和公共接口。 |
-| `runPrefix({prefix, inputDirectory, inputsManifest})` | 只读取独立 prefix 和数据方 CSV，按需执行并生成边界 CSV、样本绑定。 |
+| `runPrefix({prefix, inputDirectory, inputsManifest, executionProvider?, sessionMode?})` | 只读取独立 prefix 和数据方 CSV，复用有界会话或逐节点按需执行，生成边界 CSV、样本绑定。 |
 | `compileHighLevel({split, deploymentMode, compileConfig?})` | 编译高层任务；也可用 `source` 替代 `split`。 |
 | `generateLowLevel({task})` | 生成 MegaAG、签名及密钥需求。 |
 | `openBrowserClient({clientDirectory, keyDirectory})` | 打开任务客户端；通过 `setup()` 生成密钥或 `restore()` 恢复。 |
@@ -90,11 +90,11 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 
 输出先在 WASM 内按 1 MiB 聚合，再跨 JS 边界。在 Dedicated Worker 中，OPFS 文件优先使用 `FileSystemSyncAccessHandle`，正确处理短写，成功时 flush/close，失败时清空当前未提交文件并释放句柄；manifest 仍最后提交。OPFS 同步写入本身不提供 WritableStream 的原子替换语义，因此只用于操作拥有的未提交输出，不能覆盖已发布包。普通用户选择目录不支持同步句柄时回退 `createWritable()`，权限和磁盘错误直接传播，不用回退掩盖错误。异步回退和同步路径均保留取消、失败清理与已有产物保护。
 
-参数并行使用两个独立 Go WASM Worker，无需 SharedArrayBuffer，按密文分工，同一参数文件中的密文也可同时计算。每个 Worker 仅导入模型方的公钥上下文，独立核对公开文件哈希、profile 与实际公钥身份，不接收私钥或评估文件；完成参数编码与公钥加密。模型参数物化 Worker 串行读取 H5，预取窗口最多与参数 Worker 数相同的结果；协调 Worker 按原顺序写容器、索引与 manifest，并同步哈希。参数计算 Worker 的临时 PK 仅在模型方浏览器内存中，任务结束、取消或失败时终止并释放；不会向数据方或 native Runner 导出私钥。额外 Worker 会增加内存占用，目标机器应按实际 RSS 验收。
+参数并行默认使用四个独立 Go WASM Worker，无需 SharedArrayBuffer，按密文分工，同一参数文件中的密文也可同时计算。每个 Worker 仅导入模型方的公钥上下文，独立核对公开文件哈希、profile 与实际公钥身份，不接收私钥或评估文件；完成参数编码与公钥加密。模型参数物化 Worker 串行读取 H5，预取窗口最多与参数 Worker 数相同的结果；协调 Worker 按原顺序写容器、索引与 manifest，并同步哈希。参数计算 Worker 的临时 PK 仅在模型方浏览器内存中，任务结束、取消或失败时终止并释放；不会向数据方或 native Runner 导出私钥。额外 Worker 会增加内存占用，目标机器应按实际 RSS 验收。
 
 `setup().timings.detail` 包含 `keyPairMs`、`evaluationGenerationSerializationMs`、`fullSerializationMs`、`hashMs`、`outputWaitMs` 和 `io`。评估生成与序列化仍为组合计时，已扣除对应输出等待及哈希耗时，不把它称为纯密钥生成时间。
 
-`provisionRunner().timings` 增加 `modelPreparationMs`；`detail` 包含 `materializationMs`、`vectorDecodeMs`、`encodeMs`、`encryptMs`、`ciphertextSerializationMs`、`containerSerializationMs`、`hashMs`、`inputWaitMs`、`outputWaitMs`，以及 JS 的 `io.writeMs/closeMs/inputReadMs/writeChunks/syncFiles/asyncFiles`。双 Worker 的计算分项位于 `detail.pool.crypto`，同时记录启动与公钥导入耗时、各 Worker 完成数量和忙碌时间。`io.inputReadMs` 是等待输入源返回的时间，双 Worker 模式下包括等待计算结果，不能当作磁盘读取耗时。多 Worker 分项是各计算任务耗时之和，可大于墙钟时间；JS I/O、Go 等待及物化存在重叠，不能直接相加。`parameterEncryptionWriteHashMs` 是参数循环墙钟，pool 启动成本计入接口 `totalMs`。
+`provisionRunner().timings` 增加 `modelPreparationMs`；`detail` 包含 `materializationMs`、`vectorDecodeMs`、`encodeMs`、`encryptMs`、`ciphertextSerializationMs`、`containerSerializationMs`、`hashMs`、`inputWaitMs`、`outputWaitMs`，以及 JS 的 `io.writeMs/closeMs/inputReadMs/writeChunks/syncFiles/asyncFiles`。多 Worker 的计算分项位于 `detail.pool.crypto`，同时记录启动与公钥导入耗时、各 Worker 完成数量和忙碌时间。`io.inputReadMs` 是等待输入源返回的时间，多 Worker 模式下包括等待计算结果，不能当作磁盘读取耗时。多 Worker 分项是各计算任务耗时之和，可大于墙钟时间；JS I/O、Go 等待及物化存在重叠，不能直接相加。`parameterEncryptionWriteHashMs` 是参数循环墙钟，pool 启动成本计入接口 `totalMs`。
 
 开发性能对比可运行 `LATTI_PARAMETER_BENCHMARK=1 LATTI_BATCH_ROOT=/tmp/retina-parameter-performance CHROME_PATH=/path/to/chromium npm run test:batch`。该入口在同一任务和同一套密钥上依次测量 64 KiB/async/单 Worker、1 MiB/OPFS/单 Worker，并用默认四 Worker 参数包执行真实 native GPU 与批量解密；分项和 RSS 分别保存。前两次仅用于性能测量，其产物随后删除；实际 native 数值验收对应最后一个包。
 
@@ -102,7 +102,7 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 
 默认输入是 `retina_degree8_02/task/client/demo_10/dataset` 的十份眼底、disk、lesion 图像及 `risk_factor_5.xlsx` 原始指标。`label.csv` 仅用于后处理结果指标，不进入模型推理。完整模型为 `model/epoch041.onnx`，切分比例固定 `'0.9'`。
 
-**原图/指标 → preprocess.js 批量 CSV → 独立 prefix 串行推理 → 公钥批量加密输入 → native GPU runtime_lazy 串行推理 → WASM 批量解密 → postprocess.js 指标。** 模型方独立完成 split、suffix high/low-level 编译、一次密钥生成和参数加密。除 native FHE 推理外，主链通过浏览器接口完成；模型工具运行于 Pyodide，ONNX 推理为 ORT WASM CPU，加解密为 Go WASM。隔离的 Python/ONNX oracle 仅用于开发验收数值比较。
+**原图/指标 → preprocess.js 批量 CSV → 独立 prefix 串行推理 → 公钥批量加密输入 → native GPU runtime_lazy 串行推理 → WASM 批量解密 → postprocess.js 指标。** 模型方独立完成 split、suffix high/low-level 编译、一次密钥生成和参数加密。除 native FHE 推理外，主链通过浏览器接口完成；模型工具运行于 Pyodide，prefix ONNX 默认尝试 ORT WebGPU 并可回退 WASM CPU，加解密为 Go WASM。隔离的 Python/ONNX oracle 仅用于开发验收数值比较。
 
 | 角色/步骤 | API 或产物 |
 | --- | --- |
@@ -110,7 +110,7 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 | 模型方 split / 编译 | `prepareSplit({source, ratio:'0.9'})` 使用首样本确定接口并验证明文等价；`compileHighLevel()`、`generateLowLevel()` 只编译一次 suffix。 |
 | 模型方密钥 | 首次 `setup()` 生成一对密钥，后续 `restore()` 复用。密钥生成与 `provisionRunner()` 参数加密独立计时。 |
 | 模型方公开交接 | `exportPrefix({split})` 导出独立 prefix；`exportPublicContext()` 导出 `public_context.bin`，只含 CKKS 参数、公钥，没有评估密钥、私钥。 |
-| 数据方 prefix | `runPrefix({prefix, inputDirectory, inputsManifest})` 只接受独立 prefix，逐样本串行、逐节点按需读取权重。 |
+| 数据方 prefix | `runPrefix({prefix, inputDirectory, inputsManifest})` 只接受独立 prefix，逐样本串行，满足预算时复用一个 ORT 会话，其他模型逐节点按需读取权重。 |
 | 数据方加密 | 仅持有公开任务 metadata 的客户端调用 `importPublicContext({inputFile})`，再 `encryptBatch({mode:'server',inputDirectories,run})`；输入、参数使用同一个模型方公钥。 |
 | native GPU | `evaluate_browser_task --mode server_provisioned_runner --gpu --task-dir ... --batch-manifest ... --output-dir ... --evaluation-directory ...`，复用 runner 串行处理批次，结果逐样本写目录。 |
 | 模型方解密及后处理 | 返回 `<case_id>.result.bin` ZIP；`decryptBatch({mode:'server',outputName,inputFile,inputBatch})` 验证完整样本集合后串行解密，`postprocess_batch()` 计算 accuracy、specificity、sensitivity、AUC。 |
@@ -127,9 +127,29 @@ setup 返回 `timings.preparationMs`（目录/预检）、`generationWriteHashMs
 
 `runPrefix()` 对每个样本校验名称、shape、axes、CSV 内容，依次写 `run/cases/<case_id>/sample_manifest.json` 和 crossing CSV，最后提交 `run_manifest.json`。新 schema `latti-ai.prefix-run.v2` 保存 split/prefix hash、全部 case ID 和逐样本 manifest hash；原单样本格式仍可读取。批量加密同时校验完整 case 集合和每份 crossing hash。批次是逐样本串行调度，ONNX batch 维仍为 `N=1`，不把十份图像合并成一个大张量。
 
+prefix 输入在元数据与分配预算检查后由 NumPy 读取、解析一次，检查元素数量与 shape 匹配及数组有限值；不生成该路径没有使用的原始输入 CSV 哈希。
+
+`prepareSplit()` 首次解析并检查输入后，将数组和绑定元数据保存到私有 checkpoint；标准 ONNX 路径后续重放时直接恢复数组，不再重复扫描、解析或哈希原 CSV。完成、失败或取消后随工作区清理。该缓存不属于公开交接产物，也不改变 CSV 输入接口。
+
+`workerStages` 控制 Worker 生命周期，不减少切分、完整模型观察、prefix/suffix 推理及等价性检查。默认 `1` 全程复用同一个 Worker；`2` 在完整模型观察完成后重建 Worker，其余步骤在第二个 Worker 内完成；`'isolated'` 在每个已有 checkpoint 重建（标准非零 split 通常六阶段）。合并阶段减少环境初始化，代价是同一 Worker 内的堆和运行时缓存保留更久。大图或内存紧张环境可显式选择 `'isolated'`。
+
+`encryptBatch()` 每批建立一次 prefix-run manifest 索引，逐样本继续校验 manifest、case ID、crossing 接口及 CSV 哈希。输入加密使用 1 MiB 输出块，在支持时使用 OPFS 同步写入，否则回退异步写入；每次仍只保留当前转换的块。同步输出块间累计运行超过 32 ms 后让出事件循环，以处理取消和关闭消息；单次密码原语仍需执行完毕，因此这不是取消响应时间上限。批次 `timings.transforms.cryptoDetail.io` 的 `yieldMs/yields` 记录调度开销。
+
+server 模式 `decryptBatch()` 直接读取传入的密文 ZIP 文件快照，不再将整个 ZIP 复制到临时目录；每次仅解包当前样本，解密后的 CSV 直接写入尚未提交的输出目录，完整批次成功后再提交 manifest。失败和取消仍清理未提交输出。
+
 `public_context.bin` 与 `eval_context.bin` 用途不同：前者只用于数据方加密；后者含评估密钥，由 native Runner 使用。公钥导入拒绝 full/eval 包、错误参数、截断和尾随数据，并清除当前客户端原有私钥/解密器。只导入公钥的客户端不能解密；参数编码加密仅需公钥。`provisionRunner()` 的部署引用仍由持有模型方密钥 manifest 的会话组装。生产私钥只保留在模型方。
 
-独立 prefix 仅含 `model.onnx`、必要外部权重、`prefix.json` 和产物 manifest，不含 suffix、完整原模型、样本或私钥。导出以 1 MiB 分块落盘；执行按 offset/length 读取当前节点所需权重，复用原有执行器。`ratio='0'` 没有 prefix，`exportPrefix()` 会明确报错。所有 WASM API 和交接 schema 通用，不含 Retina 专用接口名称。
+独立 prefix 仅含 `model.onnx`、必要外部权重、`prefix.json` 和产物 manifest，不含 suffix、完整原模型、样本或私钥。导出先修改图元数据，再将所需原权重和新增常量一次打包，以 1 MiB 分块落盘，避免两次复制权重。`ratio='0'` 没有 prefix，`exportPrefix()` 会明确报错。所有 WASM API 和交接 schema 通用，不含 Retina 专用接口名称。
+
+`runPrefix()` 默认 `sessionMode:'auto'`：标准 ONNX 的 prefix 权重不超过 64 MiB、形状已知、单张量不超过 32 MiB 且推导的中间张量总量不超过 2 GiB 时，一次读取这份独立 prefix 的权重并在整个批次复用一个 ORT 会话；不满足条件时保留逐节点、按 offset/length 读取权重的路径。可设置 `sessionMode:'nodes'` 强制原有按需路径。上述预算是准入检查，并非 ORT RSS 上限。
+
+复用会话默认 `executionProvider:'auto'`，优先 WebGPU，支持独显或核显；没有适配器、初始化失败或执行失败时回退 WASM CPU，执行失败会在 CPU 重试当前样本。`executionProvider:'wasm'` 可固定 CPU；`'webgpu'` 也保留自动回退。float64 和逐节点路径使用 CPU。WebGPU 的算子仍可由 WASM provider 执行，不能将所选后端理解为全部算子都在 GPU。产物 `prefixExecution` 记录实际后端、回退原因、适配器、会话创建次数和计时。
+
+产物 `prefixTimings` 记录环境初始化、工作区挂载、prefix 导入、输入预检、Python 批次、会话释放和最终导出的耗时。初始化细分为 Pyodide、Python 依赖、源码和模块导入；`python` 细分当前样本的输入复制、CSV 加载（`inputDetails.csvParseMs/arrayCheckMs/inputHashMs` 区分解析、数组检查与输入哈希，prefix 的输入哈希为零）、ORT 文件桥接、输出生成和落盘。`ortModelReadMs`、`ortSessionOpenMs` 等是桥接内的细项。父项包含子项，不能将所有字段直接相加。`workerBeforeCommitMs` 截止最终产物 manifest 写入之前，API 墙钟还包含 Worker 启动、manifest 提交和结束清理。计时仅累加标量，不增加文件扫描或保留样本数据。
+
+输入 CSV 每次只导入当前样本；完成的 crossing CSV 和样本 manifest 立即按块写入最终 OPFS 目录，再删除工作区文件并归还槽位，批次 manifest 最后提交。`runtimeMetrics.workspacePeakFiles` 记录槽位峰值。批次记录、哈希索引和输入 manifest 仍随样本数增长，批量没有固定十样本限制，但受已有 manifest 大小、磁盘和元数据内存预算约束。
+
+native Runner 可用 `--go-memory-limit-mib 16384` 设置 Go GC 软目标，也可在进程启动前设置 `GOMEMLIMIT`；不指定 CLI 时继承 Go 的默认值或环境配置。此目标只约束 Go 管理的内存，不是进程 RSS、C++ 内存或显存上限，不会在每个样本后强制 GC。日志及结果 `batch_manifest.json` 的 `go_memory_before/after` 记录 HeapAlloc、HeapInuse、HeapReleased、GC 次数和软目标，供批次内存分析。
 
 ### 处理脚本上传及网页集成
 
