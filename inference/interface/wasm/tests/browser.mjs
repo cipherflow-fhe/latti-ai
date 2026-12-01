@@ -158,14 +158,14 @@ try {
     rejected=false;try {await client.encryptBatch({mode:'server',inputDirectories:{wrong:serverCSV}});} catch {rejected=true;}if(!rejected) throw new Error('Wrong task input accepted');
     cancelNext=true;
     rejected=false;
-    try {await client.encrypt({inputName:'input',inputFile:new File([Array(32768).fill('0.25').join(',')],'cancel.csv')});}
+    try {await client.encrypt({inputName:'input',inputFile:new File([Array(512).fill('0.25').join(',')],'cancel.csv')});}
     catch(error){rejected=error.code==='CANCELLED';}
     if(!rejected||!(await cancelAck).accepted)throw new Error('Cancellation did not settle the target request');
     const jobs=await root.getDirectoryHandle('latti-jobs');
     let absent=false;try{await jobs.getDirectoryHandle(cancelledJob);}catch(error){absent=error.name==='NotFoundError';}
     if(!absent)throw new Error('Cancelled job retained uncommitted files');
     closeNext=true;
-    const active=client.encrypt({inputName:'input',inputFile:new File([Array(32768).fill('0.25').join(',')],'close.csv')});
+    const active=client.encrypt({inputName:'input',inputFile:new File([Array(512).fill('0.25').join(',')],'close.csv')});
     const queued=client.restore();
     const terminals=await Promise.allSettled([active,queued]);
     if(terminals.some(result=>result.status!=='rejected')||!closing)throw new Error('Close did not settle active/queued work');

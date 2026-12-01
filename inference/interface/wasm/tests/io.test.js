@@ -75,3 +75,21 @@ test('sync abort returning void preserves the original write failure',async()=>{
   await assert.rejects(pump(core,'setup',[],{}, {},()=>{},()=>{},{target:async()=>handle,ioMode:'auto'}),/injected sync write/);
   assert.equal(closed,true);
 });
+
+test('sync streaming yields to cancellation messages before consuming the next chunk',async()=>{
+  const {pump}=await import('../src/io.js');let cancelled=false,aborted=false,pulls=0;
+  const handle={async createSyncAccessHandle(){return {
+    truncate(){},write(bytes){const until=performance.now()+35;while(performance.now()<until){}return bytes.length;},
+    close(){aborted=true;},
+  };}};
+  const events=[{type:'begin-output',outputId:'ciphertext'},
+    {type:'write-chunk',outputId:'ciphertext',offset:'0',chunk:new Uint8Array([1])}];
+  const core=operation=>{
+    if(operation==='start')return {data:'id'};
+    if(operation==='cancel')return {data:{type:'cancelled'}};
+    pulls++;if(!events.length)throw Error('Read past cancellation');return {data:events.shift()};
+  };
+  await assert.rejects(pump(core,'encrypt',[],{}, {},()=>{if(cancelled)throw Error('cancelled');},
+    ()=>setTimeout(()=>{cancelled=true;},0),{target:async()=>handle,ioMode:'auto'}),/cancelled/);
+  assert.equal(pulls,2);assert.equal(aborted,true);
+});

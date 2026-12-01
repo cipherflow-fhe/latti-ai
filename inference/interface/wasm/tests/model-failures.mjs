@@ -123,7 +123,7 @@ FileSystemFileHandle.prototype.createWritable=function(...args){if(this.name==='
   globalThis.parameterDirectory=await(await directory.getDirectoryHandle('task')).getDirectoryHandle('provisioner');
   globalThis.parameterKeys=await opfs.getDirectoryHandle('parameter-keys',{create:true});
   let cancellation,armed=false;
-  globalThis.parameterClient=await api.openBrowserClient({clientDirectory:parameterDirectory,keyDirectory:parameterKeys,onProgress:p=>{if(armed&&p.phase==='provision'&&p.chunkBytes>0){armed=false;cancellation=parameterClient.cancel(p.requestId);}}});
+  globalThis.parameterClient=await api.openBrowserClient({clientDirectory:parameterDirectory,keyDirectory:parameterKeys,onProgress:p=>{if(armed&&['provision','provision-parallel'].includes(p.phase)&&p.chunkBytes>0){armed=false;cancellation=parameterClient.cancel(p.requestId);}}});
   await parameterClient.setup();armed=true;
   const outputDirectory=await opfs.getDirectoryHandle('provision-cancel-output',{create:true});let error;
   try{await parameterClient.provisionRunner({task:parameterTask,parameterDirectory,outputDirectory});}catch(value){error=value;}
@@ -135,7 +135,10 @@ FileSystemFileHandle.prototype.createWritable=function(...args){if(this.name==='
  await harness.page.route('**/worker.js',route=>route.fulfill({contentType:'text/javascript',body:worker+`
 self.addEventListener('message',event=>{if(event.data.type==='provisionRunner')globalThis.failProvisionWrite=true;});
 const createWritable=FileSystemFileHandle.prototype.createWritable;
-FileSystemFileHandle.prototype.createWritable=function(...args){if(globalThis.failProvisionWrite&&this.name.endsWith('.part'))throw new DOMException('injected provision quota','QuotaExceededError');return createWritable.apply(this,args);};`}));
+const createSyncAccessHandle=FileSystemFileHandle.prototype.createSyncAccessHandle;
+const failWrite=file=>globalThis.failProvisionWrite&&(/^parameter-[0-9]+[.]bin$/.test(file.name)||file.name.endsWith('.part'));
+FileSystemFileHandle.prototype.createWritable=function(...args){if(failWrite(this))throw new DOMException('injected provision quota','QuotaExceededError');return createWritable.apply(this,args);};
+FileSystemFileHandle.prototype.createSyncAccessHandle=function(...args){if(failWrite(this))throw new DOMException('injected provision quota','QuotaExceededError');return createSyncAccessHandle.apply(this,args);};`}));
  await check('provision I/O fault and committed protection',()=>harness.page.evaluate(async()=>{
   const client=await api.openBrowserClient({clientDirectory:parameterDirectory,keyDirectory:parameterKeys});await client.restore();
   const outputDirectory=await opfs.getDirectoryHandle('provision-fault-output',{create:true}),before=await(await keptBundle.manifest.getFile()).text();let error;
@@ -162,7 +165,7 @@ FileSystemFileHandle.prototype.createWritable=function(...args){if(globalThis.fa
    manifest.files[signaturePath]={bytes:bytes.byteLength,sha256:await digest(bytes)};await write(parameterTask.directory,'artifact-manifest.json',JSON.stringify(manifest));
    const progress=[],client=await api.openBrowserClient({clientDirectory:parameterDirectory,keyDirectory:parameterKeys,onProgress:p=>progress.push(p)});let error;
    try{await client.restore();await client.provisionRunner({task:parameterTask,parameterDirectory});}catch(value){error=value;}finally{await client.close();}
-   if(!error||progress.some(p=>p.phase==='provision'&&p.chunkBytes>0))throw new Error('Invalid parameters reached encryption: '+fault);
+   if(!error||progress.some(p=>['provision','provision-parallel'].includes(p.phase)&&p.chunkBytes>0))throw new Error('Invalid parameters reached encryption: '+fault);
    if(!/Duplicate parameter argument|layout differs|no encrypted parameters/.test(error.message))throw error;
    errors.push({fault,error:error.message});
   }

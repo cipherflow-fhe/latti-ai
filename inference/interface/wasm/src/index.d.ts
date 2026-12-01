@@ -9,6 +9,7 @@ export interface Progress {
   chunkBytes: number;
   inFlightChunks: number;
   entry?: string;
+  completedEntries?: number;
   final: boolean;
 }
 export interface ArtifactRef {
@@ -25,6 +26,24 @@ export interface BatchResult {
   manifest: FileSystemFileHandle;
   count: string;
   archive?: ArtifactRef;
+  timings: {
+    totalMs: number;
+    completedEntries: number;
+    transforms: {
+      bindingMs?: number;
+      csvStageMs?: number;
+      ciphertextStageMs?: number;
+      cryptoMs?: number;
+      numericToCSVMs?: number;
+      totalMs?: number;
+      cryptoDetail?: {
+        hashMs: number;
+        inputWaitMs: number;
+        outputWaitMs: number;
+        io: {inputReadMs: number; writeMs: number; closeMs: number; writeChunks: number; syncFiles: number; asyncFiles: number; yieldMs?: number; yields?: number};
+      };
+    };
+  };
 }
 export interface KeyProfile {
   /** Exact task-format uint64 JSON, passed to Go without a JS parse/stringify. */

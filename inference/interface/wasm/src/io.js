@@ -39,9 +39,9 @@ export async function copyFile(source,target,check=()=>{}) {
 // Only the current chunk crosses the Go/JS boundary. Disk completion is the
 // acknowledgement, including patch writes and source reads.
 export async function pump(core,operation,args,directory,sources,check,progress,{target,requireSHA256=false,chunkBytes,ioMode='async',onEvent}={}) {
-  const outputs=new Map(),metrics={inputReadMs:0,writeMs:0,closeMs:0,writeChunks:0,syncFiles:0,asyncFiles:0};
+  const outputs=new Map(),metrics={inputReadMs:0,writeMs:0,closeMs:0,writeChunks:0,syncFiles:0,asyncFiles:0,yieldMs:0,yields:0};
   const operationId=core('start',operation,...(chunkBytes?[args[0]??'',args[1]??'',String(chunkBytes)]:args)).data;
-  let active=true,ack='',input,eof;
+  let active=true,ack='',input,eof,lastYield=performance.now();
   try {
     for(;;) {
       check();
@@ -72,6 +72,14 @@ export async function pump(core,operation,args,directory,sources,check,progress,
             await out.writer.seek(Number(offset));await out.writer.write(chunk);await out.writer.seek(Number(out.bytes));
           }
           progress(operation,out.bytes,result);
+          // Sync OPFS writes only yield microtasks. Let queued cancellation and
+          // close messages run during long stretches of CPU work as well.
+          if(out.writer.kind==='opfs-sync'&&performance.now()-lastYield>=32) {
+            const mark=performance.now();
+            if(globalThis.scheduler?.yield)await globalThis.scheduler.yield();
+            else await new Promise(resolve=>setTimeout(resolve,0));
+            metrics.yieldMs+=performance.now()-mark;metrics.yields++;lastYield=performance.now();
+          }
         } else if(event.type==='end-output') {
           const out=outputs.get(event.outputId);
           if(!out?.writer||BigInt(event.bytes)!==out.bytes) throw new Error('Final output length mismatch');
