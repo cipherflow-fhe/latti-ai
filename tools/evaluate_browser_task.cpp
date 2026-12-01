@@ -9,6 +9,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <limits>
 
 #include "interface/inference_runner.h"
 #include "interface/inference_server.h"
@@ -19,6 +20,7 @@ int main(int argc, char* argv[]) {
         std::string task, mode, evaluation_context, output, batch_manifest, output_directory, evaluation_directory;
         bool gpu = false;
         int device = 0;
+        int64_t go_memory_limit = -1;
         std::map<std::string, std::string> inputs;
         for (int i = 1; i < argc; ++i) {
             const std::string flag = argv[i];
@@ -45,7 +47,13 @@ int main(int argc, char* argv[]) {
                 output_directory = value;
             else if (flag == "--device")
                 device = std::stoi(value);
-            else if (flag == "--input") {
+            else if (flag == "--go-memory-limit-mib") {
+                size_t consumed = 0;
+                const auto mib = std::stoll(value, &consumed);
+                if (consumed != value.size() || mib <= 0 || mib > std::numeric_limits<int64_t>::max() / (1LL << 20))
+                    throw std::runtime_error("Go soft memory limit must be a positive integer in MiB");
+                go_memory_limit = mib * (1LL << 20);
+            } else if (flag == "--input") {
                 const auto separator = value.find('=');
                 if (separator == 0 || separator == std::string::npos || separator + 1 == value.size() ||
                     !inputs.emplace(value.substr(0, separator), value.substr(separator + 1)).second)
@@ -53,6 +61,18 @@ int main(int argc, char* argv[]) {
             } else
                 throw std::runtime_error("Unknown option: " + flag);
         }
+        if (go_memory_limit > 0)
+            SetGoMemoryLimit(go_memory_limit);
+        const auto go_memory = []() {
+            LattiGoMemoryStats stats{};
+            GetGoMemoryStats(&stats);
+            return json{{"heap_alloc", stats.heap_alloc},
+                        {"heap_inuse", stats.heap_inuse},
+                        {"heap_released", stats.heap_released},
+                        {"num_gc", stats.num_gc},
+                        {"soft_limit_bytes", stats.memory_limit}};
+        };
+        std::cout << "[Runner] Go memory: " << go_memory().dump() << std::endl;
         if (!batch_manifest.empty()) {
             if (task.empty() || output_directory.empty() || mode != "server_provisioned_runner" || !inputs.empty() ||
                 !output.empty())
@@ -104,6 +124,7 @@ int main(int argc, char* argv[]) {
             std::filesystem::create_directories(output_directory);
             InferenceRunner runner(task, gpu, device, evaluation_directory);
             runner.load();
+            std::cout << "[Runner] Go memory after load: " << go_memory().dump() << std::endl;
             json records = json::array();
             for (const auto& sample : samples) {
                 const auto id = sample.at("case_id").get<std::string>();
@@ -111,6 +132,7 @@ int main(int argc, char* argv[]) {
                 for (const auto& item : sample.at("inputs").items())
                     files.emplace(item.key(), (root / item.value().get<std::string>()).string());
                 const auto start = std::chrono::steady_clock::now();
+                const auto memory_before = go_memory();
                 auto result = runner.evaluate_inputs(files);
                 if (result.size() != 1)
                     throw std::runtime_error("Batch result archive requires one output feature");
@@ -121,7 +143,9 @@ int main(int argc, char* argv[]) {
                      {"file", filename},
                      {"output_id", result.begin()->first},
                      {"duration_ms",
-                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()}});
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()},
+                     {"go_memory_before", memory_before},
+                     {"go_memory_after", go_memory()}});
             }
             std::ofstream manifest(std::filesystem::path(output_directory) / "batch_manifest.json");
             manifest
