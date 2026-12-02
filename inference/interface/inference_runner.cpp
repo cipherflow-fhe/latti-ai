@@ -17,6 +17,9 @@
  */
 
 #include "interface/inference_runner.h"
+#ifdef INFERENCE_SDK_ENABLE_GPU
+#    include "lattisense/mega_ag_runners/wrapper.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -244,7 +247,22 @@ InferenceRunner::InferenceRunner(const std::string& runner_dir,
     : runner_dir_(runner_dir), evaluation_directory_(evaluation_directory), use_gpu_(use_gpu), gpu_device_(gpu_device) {
 }
 
-InferenceRunner::~InferenceRunner() = default;
+InferenceRunner::~InferenceRunner() {
+    try {
+        release_device();
+    } catch (...) {}
+}
+
+void InferenceRunner::release_device() {
+#ifdef INFERENCE_SDK_ENABLE_GPU
+    if (use_gpu_ && eval_context_) {
+        if (begin_fhe_gpu_resource_release(false) != FHE_TASK_OK)
+            throw std::runtime_error("RESOURCE_BUSY: another GPU owner is active");
+        if (finish_fhe_gpu_resource_release(gpu_device_) != FHE_TASK_OK)
+            throw std::runtime_error("RESOURCE_ERROR: GPU resource release failed");
+    }
+#endif
+}
 
 void InferenceRunner::read_configuration() {
     task_config_ = read_json((runner_dir_ / "task_config.json").string());

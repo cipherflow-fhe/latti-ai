@@ -23,9 +23,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(pybind11 REQUIRED)
 find_package(HDF5 REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 set(LATTI_AI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
-set(LATTI_AI_BUILD "${LATTI_AI_ROOT}/build")
+set(LATTI_AI_BUILD "${LATTI_AI_ROOT}/build" CACHE PATH "Native build directory")
 
 include_directories(${LATTI_AI_ROOT}/inference)
 include_directories(${LATTI_AI_ROOT}/inference/lib)
@@ -44,6 +45,7 @@ pybind11_add_module(latti_inference bindings.cpp)
 target_compile_options(latti_inference PRIVATE -maes)
 target_link_libraries(latti_inference PRIVATE
     inference_interface
+    OpenSSL::Crypto
     inference_task
     fhe_layers
     log
@@ -55,7 +57,7 @@ target_link_libraries(latti_inference PRIVATE
 # Set RPATH so the .so can find shared libs relative to itself
 set_target_properties(latti_inference PROPERTIES
     INSTALL_RPATH "$ORIGIN;$ORIGIN/../../../build/inference/lattisense"
-    BUILD_WITH_INSTALL_RPATH ON
+    BUILD_WITH_INSTALL_RPATH OFF
 )
 
 install(TARGETS latti_inference DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})

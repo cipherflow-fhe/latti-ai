@@ -22,6 +22,7 @@
 
 #include "interface/inference_client.h"
 #include "interface/inference_server.h"
+#include "interface/inference_runner.h"
 
 namespace py = pybind11;
 
@@ -59,6 +60,18 @@ static std::map<std::string, Bytes> from_pybytes_dict(const py::dict& d) {
     return m;
 }
 
+static void call_progress(const py::object& callback, int completed, int total) {
+    py::gil_scoped_acquire acquire;
+    try {
+        callback(completed, total);
+    } catch (const py::error_already_set& error) {
+        // The scheduler may retain exception_ptr in thread-local state. Keeping
+        // a Python exception there deadlocks its GIL-acquiring deleter after
+        // Py_Finalize. Destroy it here while Python and the GIL are still live.
+        throw std::runtime_error(error.what());
+    }
+}
+
 PYBIND11_MODULE(latti_inference, m) {
     m.doc() = "Python bindings for latti-ai FHE inference engine";
 
@@ -73,14 +86,17 @@ PYBIND11_MODULE(latti_inference, m) {
              }),
              py::arg("client_dir"))
         .def("setup", &InferenceClient::setup, py::call_guard<py::gil_scoped_release>())
-        .def("load_full_context", [](InferenceClient& self, const py::bytes& full) {
-            auto data = from_pybytes(full);
-            py::gil_scoped_release release;
-            self.load_full_context(data);
-        }, py::arg("full_context"))
+        .def(
+            "load_full_context",
+            [](InferenceClient& self, const py::bytes& full) {
+                auto data = from_pybytes(full);
+                py::gil_scoped_release release;
+                self.load_full_context(data);
+            },
+            py::arg("full_context"))
         .def("release", &InferenceClient::release, py::call_guard<py::gil_scoped_release>())
-        .def("export_eval_context_to_file", &InferenceClient::export_eval_context_to_file,
-             py::arg("path"), py::call_guard<py::gil_scoped_release>())
+        .def("export_eval_context_to_file", &InferenceClient::export_eval_context_to_file, py::arg("path"),
+             py::call_guard<py::gil_scoped_release>())
         .def("export_eval_context",
              [](const InferenceClient& self) {
                  Bytes data;
@@ -120,8 +136,8 @@ PYBIND11_MODULE(latti_inference, m) {
                  return std::make_unique<InferenceServer>(server_dir, use_gpu, gpu_device);
              }),
              py::arg("server_dir"), py::arg("use_gpu") = false, py::arg("gpu_device") = 0)
-        .def("import_eval_context_file", &InferenceServer::import_eval_context_file,
-             py::arg("path"), py::call_guard<py::gil_scoped_release>())
+        .def("import_eval_context_file", &InferenceServer::import_eval_context_file, py::arg("path"),
+             py::call_guard<py::gil_scoped_release>())
         .def(
             "import_eval_context",
             [](InferenceServer& self, const py::bytes& eval_ctx) {
@@ -139,10 +155,7 @@ PYBIND11_MODULE(latti_inference, m) {
                 lattisense::ProgressCallback cpp_cb = nullptr;
                 if (!progress_callback.is_none()) {
                     auto cb_ref = std::make_shared<py::object>(progress_callback);
-                    cpp_cb = [cb_ref](int completed, int total) {
-                        py::gil_scoped_acquire acquire;
-                        (*cb_ref)(completed, total);
-                    };
+                    cpp_cb = [cb_ref](int completed, int total) { call_progress(*cb_ref, completed, total); };
                 }
                 std::map<std::string, Bytes> result;
                 {
@@ -154,4 +167,52 @@ PYBIND11_MODULE(latti_inference, m) {
             py::arg("encrypted_inputs"), py::arg("progress_callback") = py::none())
         .def("evaluate_plaintext", &InferenceServer::evaluate_plaintext, py::arg("input_csvs"),
              py::call_guard<py::gil_scoped_release>());
+    m.def("runtime_memory_stats", []() {
+        LattiGoMemoryStats stats{};
+        GetGoMemoryStats(&stats);
+        py::dict out;
+        out["heap_alloc"] = stats.heap_alloc;
+        out["heap_inuse"] = stats.heap_inuse;
+        out["heap_released"] = stats.heap_released;
+        out["num_gc"] = stats.num_gc;
+        out["memory_limit"] = stats.memory_limit;
+        return out;
+    });
+    py::class_<InferenceRunner>(m, "InferenceRunner")
+        .def(py::init<const std::string&, bool, int, const std::string&>(), py::arg("runner_dir"),
+             py::arg("use_gpu") = false, py::arg("gpu_device") = 0, py::arg("evaluation_directory") = "")
+        .def("load", &InferenceRunner::load, py::call_guard<py::gil_scoped_release>())
+        .def("release_device", &InferenceRunner::release_device, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "evaluate_inputs",
+            [](InferenceRunner& self, const std::map<std::string, std::string>& inputs, py::object callback) {
+                lattisense::ProgressCallback progress = nullptr;
+                if (!callback.is_none()) {
+                    auto ref = std::make_shared<py::object>(callback);
+                    progress = [ref](int completed, int total) { call_progress(*ref, completed, total); };
+                }
+                std::map<std::string, Bytes> output;
+                {
+                    py::gil_scoped_release release;
+                    output = self.evaluate_inputs(inputs, progress);
+                }
+                return to_pybytes_dict(output);
+            },
+            py::arg("input_files"), py::arg("progress_callback") = py::none())
+        .def(
+            "evaluate_plaintext_input",
+            [](InferenceRunner& self, const std::map<std::string, std::string>& inputs, py::object callback) {
+                lattisense::ProgressCallback progress = nullptr;
+                if (!callback.is_none()) {
+                    auto ref = std::make_shared<py::object>(callback);
+                    progress = [ref](int completed, int total) { call_progress(*ref, completed, total); };
+                }
+                std::map<std::string, Bytes> output;
+                {
+                    py::gil_scoped_release release;
+                    output = self.evaluate_plaintext_input(inputs, progress);
+                }
+                return to_pybytes_dict(output);
+            },
+            py::arg("input_csvs"), py::arg("progress_callback") = py::none());
 }
