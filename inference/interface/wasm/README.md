@@ -7,7 +7,7 @@
 1. 将完整 `dist/` 部署为网站静态目录，保留内部相对路径。建议与页面同源，正确提供 JS/WASM MIME 类型（WASM 为 `application/wasm`）。
 2. 页面导入 `dist/index.js`，为按钮接入接口、文件选择、进度和错误提示。
 3. 用户访问页面后，浏览器按接口调用自动下载资源、启动 Worker 并加载 WASM，计算在用户设备上执行。首次加载需要等待；用户只需选择文件并授权目录读写。
-4. 原生 FHE 后缀推理由独立部署的 Server/Runner 执行，网页需接入上传和结果回传。包内不包含业务推理服务器。
+4. 原生 FHE 后缀推理由独立部署的 Server/Runner 执行。独立 WASM 包不含服务器；下述组合交付包另含 FHE 容器镜像，通过用户授权的本地挂载目录或已有 TAA 传输接入现有任务 API。
 
 | 访问方式 | 条件 |
 | --- | --- |
@@ -29,6 +29,7 @@
 | `prepareSplit({source, ratio, workerStages?})` | 从 ONNX 和具名张量（`.bin + manifest` 或旧 CSV）切分模型；默认单 Worker，`workerStages:2` 在观察推理后重建，`'isolated'` 保留逐 checkpoint 隔离。`ratio: '0'` 不生成 prefix，suffix 保留完整原始 ONNX。 |
 | `exportPrefix({split, outputDirectory?})` | 从已验证的 split 流式导出独立 prefix 图、必要权重和公共接口。 |
 | `runPrefix({prefix, inputDirectory, inputsManifest, executionProvider?, sessionMode?, outputFormat?})` | 只读取独立 prefix 和数据方张量，默认生成原始二进制边界张量及样本绑定；`outputFormat:'csv'` 保留旧输出。 |
+| `runModel({source,inputDirectory,inputsManifest})` | 批量运行原始完整 ONNX，复用一个 ORT/WASM 会话，生成全部输出的 bin+manifest，供独立参考比较。 |
 | `compileHighLevel({split, deploymentMode, compileConfig?})` | 编译高层任务；也可用 `source` 替代 `split`。 |
 | `generateLowLevel({task})` | 生成 MegaAG、签名及密钥需求。 |
 | `openBrowserClient({clientDirectory, keyDirectory})` | 打开任务客户端；通过 `setup()` 生成密钥或 `restore()` 恢复。 |
@@ -182,7 +183,7 @@ native Runner 可用 `--go-memory-limit-mib 16384` 设置 Go GC 软目标，也�
 
 ### 处理脚本上传及网页集成
 
-`delivery/batch-workflow.mjs` 的通用 `runParameterBatchWorkflow()` 是可复用接线示例，参数包含模型/原始数据目录、预处理/后处理 URL、密钥目录和 `runNative` 回调。生产项目用回调上传输入密文、调用 native GPU 服务并取回结果 ZIP；交付校验回调读取已绑定的固定 ZIP。
+`delivery/batch-workflow.mjs` 的通用 `runParameterBatchWorkflow()` 是可复用接线示例，参数包含模型/原始数据目录、预处理/后处理 URL、密钥目录和 `runNative` 回调。生产项目用回调传输输入密文、调用 native GPU 服务并取回结果 ZIP。`delivery/service/workflow.mjs` 使用授权目录有界落盘，调用现有任务 API，并等待结果 API 的 `download_url` 就绪；旧回放夹具仅保留为历史诊断入口。
 
 ```js
 import {uploadProcessingScripts} from '/runtime/index.js';
@@ -206,34 +207,30 @@ CNN 使用 multiplexed 布局，支持已适配的 dense、Conv2D（含 depthwis
 
 ## 开发与交付校验
 
-默认仅验收 **Retina 十样本 / split=0.9 / 输入与参数均公钥加密**。交付 ZIP 包含：
+默认验收 **Retina 十样本 / split=0.9 / 输入与参数均公钥加密**，真实 FHE 由交付的 v2.1 容器运行，其余阶段调用包内浏览器 WASM 接口。原始图像开始，生成一次新密钥，比较完整 ONNX 的全部 20 个输出，最大绝对误差须 `<0.1`。
 
-| 路径 | 内容 |
-| --- | --- |
-| `WASM-0.2.0.zip` | 独立完整 WASM/JS 运行时包。 |
-| `retina/model/epoch041.onnx` | 原始完整 ONNX。 |
-| `retina/dataset/` | 十份原图、disk/lesion、原始 XLSX 和 labels。 |
-| `retina/prepared/` | 已验收的十样本张量与输入 manifest，供诊断；格式以对应交付包 manifest 为准，默认仍重新预处理原图。 |
-| `processing/preprocess.js`、`postprocess.js` | 独立预处理和后处理脚本。 |
-| `fixture/output.zip` | 真实 native GPU runtime_lazy 批量结果密文。 |
-| `fixture/public_context.bin` | 数据方使用的仅公钥上下文。 |
-| `fixture/test-keys/` | 固定密文配套的演示密钥，含测试私钥及评估上下文。 |
-| `workflow-check.mjs`、`batch-workflow.mjs`、`index.html` | 通用批量接线及默认交付校验页面。 |
-| `delivery-manifest.json`、`SHA256SUMS` | 模型、原始数据、配置、逐样本 crossing、密钥身份与结果来源绑定。 |
+最小组合交付包只含一份 `wasm/WASM-0.2.0.zip`、`image/fhe-service-v2.1.tar.gz`、`examples/retina/model-owner/` 中的模型/配置/可信脚本与 `examples/retina/data-provider/dataset/` 中的十样本图像/掩码/XLSX/标签，以及配置、网页、启动脚本、许可证和哈希清单。不含 prepared、预生成密钥、加密参数或结果密文。预/后处理脚本只放示例目录，不嵌入通用 WASM ZIP；示例页面与专用接线位于 `examples/retina/`，通用批次接线位于 `web/batch-workflow.mjs`。
 
-固定密文回放只替代 native GPU FHE 执行。页面会实际重跑原图预处理、split、独立 prefix、两级编译、参数加密、公钥导入/批量输入加密、批量解密和后处理。每个 crossing 的 case ID/hash 必须与密文来源一致，再检查全部输出误差 `<0.1`。**回放不能证明本次新生成的参数包已经被 native 执行。** 更换模型、样本或密钥后须重新执行 native Runner。
+解压后执行 `bash start.sh`，打开 `http://localhost:8000/`，选择交付根目录和脚本提示的服务数据目录，再开始验收。公开评估上下文仅部署一次到 `keys/<profileId>/<keyIdentity>/`；任务只引用该目录。私钥保留浏览器 OPFS。浏览器按授权目录流式落盘，或由现有 TAA 传输；FHE HTTP 任务、进度、取消和结果 API 不变，不新增上传接口。接收方需 Docker、NVIDIA 驱动/Container Toolkit 和 Chromium，无需宿主 Python/Node/CUDA。
 
-外层 ZIP 汇集双方测试材料，内含公开演示私钥，禁止用于业务数据。生产发给数据方的只有独立 prefix、公开任务 metadata、仅公钥 context；Runner 获得评估上下文和加密参数。整个交付 ZIP 不应作为生产数据方交接包。
-
-解压后运行 `python3 serve.py`，或用现有 Chromium 网页项目同源服务页面、`processing/`，并将嵌套 WASM ZIP 的 `dist/` 部署到 `/runtime/`。Python 只提供本地示例静态服务，不是浏览器运行依赖。打开 `http://localhost:8000/`，选择交付根目录并开始校验。较大的演示评估上下文需要预留磁盘空间。
+开发构建与回归：
 
 ```sh
 npm ci
 npm run build
 npm test
-LATTI_RETINA_DELIVERY_DIRECTORY=/交付根目录 \
-CHROME_PATH=/path/to/chromium npm run test:delivery
 ```
+
+FHE 镜像沿用 latti-client 的 `stage-runtime-v2.1.py --service-only` → `server/Dockerfile` → `build-node-image.sh` → `docker save` 流程。镜像构建完成后，从本目录打组合包：
+
+```sh
+python3 package_service_delivery.py --image /tmp/latti-server-node-v2.1.tar.gz \
+  --image-tag latti/latti-server-node:v2.1-构建标识 \
+  --client-repo /home/linghm/latti-client \
+  --output /home/linghm/latti-ai-fix/taa-delivery --name retina-wasm-fhe-v2.1-构建标识
+```
+
+自动化验收 `npm run test:delivery` 使用真实目录选择器，需要桌面会话及测试环境提供的授权操作助手；业务文件由浏览器句柄写入，助手只操作选择器。设置 `LATTI_SERVICE_PACKAGE`、`LATTI_SERVICE_DATA`、`LATTI_SERVICE_EVIDENCE`、`LATTI_DIRECTORY_PICKER_HELPER`，并按测试入口启动端口对应的容器。交付用户直接操作网页，不需要该开发助手。`test:retina-delivery` 同义；旧固定密文回放仅使用 `test:delivery-replay`，不能代替真实端到端验收。
 
 真实 native GPU 完整验收默认同样是上述十样本夹具（批量接口不限制为十个样本），临时产物放 `/tmp`。开发 oracle 需 NumPy、ONNX/ORT、Pillow、scikit-learn 及 `xlrd==1.2.0`（资源参考脚本读取 XLSX），这些只供独立数值校验，不属于网页运行依赖：
 
@@ -263,16 +260,7 @@ CHROME_PATH=/path/to/chromium node tests/parameter-refresh.mjs
 
 该入口实际重新生成参数包并执行 native GPU、WASM 批量解密与完整 ONNX/sklearn 比较；复用预处理/prefix/编译/输入密文，不生成新密钥，也不回放旧结果密文。当前刷新后处理/oracle 使用 Retina 十样本夹具，WASM 生产 API 保持通用。 可设置 `LATTI_PARAMETER_WORKERS=1|2|4|8` 测试不同参数 Worker 数；`provision-parameters` 与 `export-runner` 单独采样，导出等待不计入 provision 的峰值内存。对比峰值时每组使用新的浏览器进程，保持相同任务、密钥、1MiB/OPFS及无slot自校验配置。
 
-`test:batch` 为同义入口，`test:retina-delivery` 为 `test:delivery` 同义入口。历史六模型单样本诊断保留在 `test:legacy-model-workflow -- --models bert,vit,retina,imagenet,yolov5,cifar10 --modes input,parameter`；它不替代原图批量验收。
-
-打包使用 `npm run package -- /tmp/wasm-package` 生成内层包，然后：
-
-```sh
-python3 package_retina_split_delivery.py --wasm /tmp/wasm-package/WASM-0.2.0.zip \
-  --acceptance /tmp/retina-batch-acceptance \
-  --output /home/linghm/latti-ai-fix/taa-delivery \
-  --name retina-batch10-split09-encrypted-input-parameter-wasm-delivery-20261127
-```
+`test:batch` 为 `test:model-workflow` 同义入口。历史六模型单样本诊断保留在 `test:legacy-model-workflow -- --models bert,vit,retina,imagenet,yolov5,cifar10 --modes input,parameter`；它不替代原图批量验收。
 
 运行时使用 Pyodide 0.27.7、ORT Web 1.23.2、Lattigo v6，资源/hash 见 `model-resources.lock.json` 和 `dist/manifest.json`。验收报告另存 `latti-ai-reports/`，工作区仅保留实现、规范及测试代码。详细规则见 `docs/spec/wasm_onnx_split_compile_design.md`。
 

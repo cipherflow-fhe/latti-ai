@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retina WASM + FHE 服务验收</title>
+<style>body{font:16px/1.65 system-ui;max-width:900px;margin:40px auto;padding:0 20px;color:#172333}button,input{font:inherit;padding:8px;margin:6px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f7;padding:16px}</style>
+<h1>Retina 十样本端到端验收</h1>
+<p>原图 → 浏览器 WASM → FHE 服务 GPU 推理 → 浏览器解密与误差校验。split=0.9，输入和参数均加密。首次运行自动生成一套密钥。</p>
+<p>依次选择本交付根目录和 start.sh 提示的服务数据目录。服务数据目录用于发布公开评估密钥、加密参数和输入密文；私钥保存在浏览器。</p>
+<button id="delivery">选择交付目录</button><button id="data">选择服务数据目录</button>
+<label>FHE API <input id="api" value="http://127.0.0.1:58996"></label>
+<button id="run" disabled>开始验收</button><button id="save" disabled>下载报告</button>
+<p id="status" role="status">等待选择目录</p><pre id="log"></pre>
+<script type="module">
+import {runServiceAcceptance} from '/examples/retina/workflow.mjs';
+let deliveryDirectory,serviceDirectory,report;const $=id=>document.getElementById(id);
+const ready=()=>{$('run').disabled=!(deliveryDirectory&&serviceDirectory);};
+$('delivery').onclick=async()=>{try{deliveryDirectory=await showDirectoryPicker({mode:'read'});ready();}catch(e){$('status').textContent=e.message;}};
+$('data').onclick=async()=>{try{serviceDirectory=await showDirectoryPicker({mode:'readwrite'});ready();}catch(e){$('status').textContent=e.message;}};
+$('run').onclick=async()=>{ $('run').disabled=true;try{
+ globalThis.deliveryCheckResult=await runServiceAcceptance({deliveryDirectory,serviceDirectory,apiURL:$('api').value,
+ onStage:async name=>{$('status').textContent=name;$('log').textContent+=name+'\n';},onProgress:event=>{if(event.task)$('status').textContent='GPU FHE '+event.task.progress+'%';}});
+ report=deliveryCheckResult.report;$('status').textContent='通过，最大绝对误差 '+report.maxAbsError;$('log').textContent+=JSON.stringify(report,null,2);
+ }catch(e){report={status:'failed',message:e.message};$('status').textContent=e.message;}finally{$('save').disabled=false;ready();}};
+$('save').onclick=()=>{const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));a.href=url;a.download='retina-wasm-fhe-acceptance.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+</script></html>
