@@ -6,7 +6,7 @@ import path from 'node:path';
 import {chromium} from 'playwright-core';
 
 // Test transport and measurements only. Runtime owns Feature/ZIP operations.
-export async function browserHarness(artifacts,mounts={}) {
+export async function browserHarness(artifacts,mounts={}, {measureGoMemory=false}={}) {
   const runtime=path.resolve(process.env.LATTI_RUNTIME_DIRECTORY||path.join(import.meta.dirname,'../dist'));
   await mkdir(artifacts,{recursive:true});
   const server=createServer(async(req,res)=>{
@@ -46,24 +46,45 @@ export async function browserHarness(artifacts,mounts={}) {
   });
   page.on('console',message=>console.log('[browser]',message.text()));page.on('pageerror',error=>console.error(error));
   const cdp=await context.browser().newBrowserCDPSession();
-  const heapSessions=new Map(),pending=new Map();let nextMessage=0;
+  const heapSessions=new Map(),pending=new Map(),goObjects=new Map();let nextMessage=0;
   cdp.on('Target.receivedMessageFromTarget',event=>{
     const response=JSON.parse(event.message),request=pending.get(response.id);
     if(!request)return;pending.delete(response.id);
     if(response.error)request.reject(new Error(response.error.message));else request.resolve(response.result);
   });
-  const heapUsage=sessionId=>new Promise((resolve,reject)=>{
+  const workerCommand=(sessionId,method,params={})=>new Promise((resolve,reject)=>{
     const id=++nextMessage;
     const timeout=setTimeout(()=>{pending.delete(id);reject(new Error('Heap sample timed out'));},2000);
     pending.set(id,{resolve:value=>{clearTimeout(timeout);resolve(value);},reject:error=>{clearTimeout(timeout);reject(error);}});
-    cdp.send('Target.sendMessageToTarget',{sessionId,message:JSON.stringify({id,method:'Runtime.getHeapUsage'})}).catch(error=>{
+    cdp.send('Target.sendMessageToTarget',{sessionId,message:JSON.stringify({id,method,params})}).catch(error=>{
       const request=pending.get(id);pending.delete(id);request?.reject(error);
     });
   });
+  const heapUsage=sessionId=>workerCommand(sessionId,'Runtime.getHeapUsage');
+  // Inspect the Go bridge's existing closure; no instrumentation or extra
+  // messages enter the business Worker, and no secret/heap data is copied out.
+  const goMemory=async sessionId=>{
+    if(!goObjects.has(sessionId)){
+      const {result}=await workerCommand(sessionId,'Runtime.evaluate',{expression:'globalThis.lattiCore'});
+      if(result.type!=='function')return;
+      const properties=await workerCommand(sessionId,'Runtime.getProperties',{objectId:result.objectId});
+      const scopes=properties.internalProperties?.find(p=>p.name==='[[Scopes]]')?.value;
+      if(!scopes?.objectId)return;
+      const list=await workerCommand(sessionId,'Runtime.getProperties',{objectId:scopes.objectId,ownProperties:true});
+      for(const scope of list.result.filter(p=>/^\d+$/.test(p.name))){
+        const members=await workerCommand(sessionId,'Runtime.getProperties',{objectId:scope.value.objectId,ownProperties:true});
+        const go=members.result.find(p=>p.name==='go');
+        if(go?.value?.objectId){goObjects.set(sessionId,go.value.objectId);break;}
+      }
+    }
+    if(!goObjects.has(sessionId))return;
+    const {result}=await workerCommand(sessionId,'Runtime.callFunctionOn',{objectId:goObjects.get(sessionId),functionDeclaration:'function(){return this.mem.buffer.byteLength}',returnByValue:true});
+    return result.value;
+  };
   const rss={sampleIntervalMs:Number(process.env.LATTI_MEMORY_SAMPLE_MS||250),samples:0,rendererPeakKiB:0,chromeProcessesPeakKiB:0,
     jsHeapPeakBytes:0,workerJSHeapPeakBytes:0,externalArrayBufferPeakBytes:0,embedderHeapPeakBytes:0,jsHeapSamples:0,heapSampleErrors:0,
     limitBytes:4294967296,baselineRendererKiB:null,baselineChromeKiB:null,
-    maxSampleGapMs:0,processReadErrors:0,observations:[]};let sampling=false,heapSampling=false,lastSample,heapPending;
+    maxSampleGapMs:0,processReadErrors:0,observations:[],goWorkerMemory:[]};let sampling=false,heapSampling=false,lastSample,heapPending;
   const phaseMetrics={};let currentPhase;
   const sample=async()=>{
     if(sampling)return;sampling=true;
@@ -94,6 +115,10 @@ export async function browserHarness(artifacts,mounts={}) {
             try {
               if(!heapSessions.has(target.targetId))heapSessions.set(target.targetId,(await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:false})).sessionId);
               const usage=await heapUsage(heapSessions.get(target.targetId));js+=usage.usedSize;backing+=usage.backingStorageSize||0;embedder+=usage.embedderHeapUsedSize||0;
+              if(measureGoMemory&&target.type==='worker'){
+                const bytes=await goMemory(heapSessions.get(target.targetId));
+                if(Number.isFinite(bytes))rss.goWorkerMemory.push({at:Date.now(),phase:currentPhase,targetId:target.targetId,url:target.url,bytes});
+              }
               if(target.type==='worker')workerJS+=usage.usedSize;
               rss.jsHeapSamples++;
             } catch {rss.heapSampleErrors++;heapSessions.delete(target.targetId);}

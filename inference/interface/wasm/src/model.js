@@ -78,6 +78,7 @@ export async function openBrowserModelTools({onProgress,timeoutMs=1800000}={}) {
       if(![1,2,'isolated'].includes(workerStages))return Promise.reject(new Error('Split workerStages must be 1, 2 or isolated'));
       return request('prepareSplit',{...options,workerStages});
     },
+    runModel: options=>request('runModel',options),
     exportPrefix: options=>request('exportPrefix',options),
     runPrefix: options=>request('runPrefix',options),
     compileHighLevel: options=>request('compileHighLevel',options),

@@ -230,7 +230,7 @@ json.dumps(sorted(str(p.relative_to(artifact_root)) for p in Path(export_directo
 }
 async function execute(message) {
   operation={...message,started:performance.now()};
-  if(message.type==='runPrefix')operation.prefixTimings={};
+  if(['runPrefix','runModel'].includes(message.type))operation.prefixTimings={};
   let started=performance.now();
   await initialize();
   prefixTime('initializeMs',started);started=performance.now();
@@ -330,6 +330,37 @@ json.dumps(graph)
     await withGlobals({split_manifest:manifest.virtualRoot+'/'+manifest.entry,prefix_output:root},
       'pipeline.export_prefix(split_manifest, prefix_output)');
     return exportArtifact(root,'prefix','prefix.json');
+  }
+  if(message.type==='runModel') {
+    operation.executionProvider='wasm';
+    const batch=JSON.parse(await(await fileOf(message.inputsManifest)).text());
+    if(!Array.isArray(batch.samples)||!batch.samples.length)throw Error('Expected a model input batch');
+    const sourceRoot=root+'/source';
+    const modelPath=relative(message.source.modelPath);
+    await copyIn(await fileAt(message.source.directory,modelPath),sourceRoot+'/'+modelPath);
+    const refs=JSON.parse(await withGlobals({source_root:sourceRoot,model_path:modelPath},`
+model = pipeline.model_metadata(Path(source_root, model_path))
+json.dumps(sorted(set(e.value for t in model.graph.initializer for e in t.external_data if e.key == 'location')))
+`));
+    for(const path of refs)await copyIn(await fileAt(message.source.directory,relative(path)),sourceRoot+'/'+relative(path));
+    let active=[];const persisted={};
+    const sampleIO=async(action,text)=>{
+      if(action==='load'){
+        for(const entry of JSON.parse(text)){
+          const name=relative(entry.format==='raw'?entry.file:entry.csv);
+          await copyIn(await fileAt(message.inputDirectory,name),root+'/inputs/'+name);active.push(root+'/inputs/'+name);
+        }
+      }else{
+        const paths=JSON.parse(await withGlobals({reference_case_root:text},"json.dumps([str(p) for p in Path(reference_case_root).rglob('*') if p.is_file()])"));
+        for(const path of paths){const name=relative(path.slice(root.length+1)),f=await fileAt(operation.outputDirectory,name,true);persisted[name]={bytes:await copyOut(path,f),sha256:await hashIn(path)};}
+        for(const path of new Set(active))python.FS.unlink(path);active=[];
+      }
+    };
+    try{
+      await withGlobals({model_path:sourceRoot+'/'+modelPath,batch_json:JSON.stringify(batch),input_root:root+'/inputs',output_root:root+'/outputs',ort_run:ortRun,sample_io:sampleIO},
+        'await pipeline.run_model_batch(model_path, batch_json, input_root, output_root, ort_run, sample_io)');
+      return await exportArtifact(root,'reference','outputs/manifest.json',{execution:prefixSession?.metrics},root+'/outputs',persisted);
+    }finally{await prefixSession?.close();prefixSession=undefined;}
   }
   if(message.type==='runPrefix') {
     if(!['auto','webgpu','wasm'].includes(message.executionProvider??'auto')||!['auto','nodes'].includes(message.sessionMode??'auto'))throw new Error('Invalid prefix execution options');

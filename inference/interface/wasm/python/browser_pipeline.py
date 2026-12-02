@@ -960,3 +960,78 @@ async def run_standard_request(request, directory, ort_run):
         if name not in values and name in initializers:
             values[name] = _read_weight(request, initializers[name])
     return {name: values[name] for name in requested}
+
+
+async def run_model_batch(model_path, batch_json, input_root, output_root, ort_run, sample_io):
+    """Independent full ONNX reference, one sample buffer and one ORT session."""
+    import shutil
+    from onnx_split_contract import file_hash
+
+    batch = json.loads(batch_json)
+    model = onnx.load(model_path)
+    output_root = Path(output_root)
+    output_root.mkdir(parents=True)
+    request_root = output_root.parent / 'reference-ort'
+    results, seen = [], set()
+    request = None
+    for index, sample in enumerate(batch['samples']):
+        case_id = sample['case_id']
+        if (
+            not isinstance(case_id, str)
+            or not case_id
+            or any(c in case_id for c in '/\\\0')
+            or case_id in ('.', '..')
+            or case_id in seen
+        ):
+            raise ValueError('Invalid or duplicate reference case')
+        seen.add(case_id)
+        await sample_io('load', json.dumps(sample['inputs']))
+        feeds, _ = load_inputs(model, sample['inputs'], Path(input_root))
+        if request is None:
+            dimensions = {}
+            for value in model.graph.input:
+                if value.name in feeds:
+                    array = feeds[value.name]
+                    for dim, size in zip(value.type.tensor_type.shape.dim, array.shape):
+                        if dim.dim_param:
+                            if dim.dim_param in dimensions and dimensions[dim.dim_param] != size:
+                                raise ValueError('Inconsistent symbolic input dimension: ' + dim.dim_param)
+                            dimensions[dim.dim_param] = size
+                    value.CopyFrom(
+                        onnx.helper.make_tensor_value_info(
+                            value.name, onnx.helper.np_dtype_to_tensor_dtype(array.dtype), list(array.shape)
+                        )
+                    )
+            for value in [*model.graph.value_info, *model.graph.output]:
+                for dim in value.type.tensor_type.shape.dim:
+                    if dim.dim_param in dimensions:
+                        dim.dim_value = dimensions[dim.dim_param]
+            request = write_ort_request(dict(stage='reference', model=model, feeds=feeds, outputs=None), request_root)
+            request['reuseSession'] = True
+        else:
+            for entry in request['feeds']:
+                np.ascontiguousarray(feeds[entry['name']]).tofile(entry['file'])
+        values = read_ort_result(request_root, await ort_run(json.dumps(request)))
+        directory = output_root / case_id
+        directory.mkdir()
+        outputs = []
+        for number, (name, value) in enumerate(values.items()):
+            file = directory / f'output-{number}.bin'
+            np.ascontiguousarray(value, dtype=value.dtype.newbyteorder('<')).tofile(file)
+            outputs.append(
+                dict(
+                    name=name,
+                    file=str(file.relative_to(output_root.parent)),
+                    format='raw',
+                    shape=list(value.shape),
+                    dtype=str(value.dtype),
+                    bytes=file.stat().st_size,
+                    byte_order='little',
+                    order='C',
+                    sha256=file_hash(file),
+                )
+            )
+        results.append(dict(case_id=case_id, outputs=outputs))
+        await sample_io('persist', str(directory))
+        shutil.rmtree(directory)
+    (output_root / 'manifest.json').write_text(json.dumps(dict(samples=results), indent=2) + '\n')

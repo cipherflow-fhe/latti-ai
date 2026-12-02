@@ -85,6 +85,8 @@ export interface ModelSources {
 }
 export type DeploymentMode = 'client_encrypted_input' | 'server_provisioned_runner';
 export interface BrowserModelTools {
+  /** Execute the complete original ONNX in the browser, reusing one bounded session. */
+  runModel(options: {source: {directory: FileSystemDirectoryHandle; modelPath: string}; inputDirectory: FileSystemDirectoryHandle; inputsManifest: FileSource; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
   /** Worker lifetimes, not validation steps: default 1; isolated keeps every checkpoint. */
   prepareSplit(options: {source: ModelSources; ratio: string; workerStages?: 1 | 2 | 'isolated'; outputDirectory?: FileSystemDirectoryHandle}): Promise<ArtifactDirectory>;
   /** Export only the independent prefix graph, required weights and public interfaces. */
